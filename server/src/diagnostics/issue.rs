@@ -19,6 +19,9 @@ use crate::{
 pub const ISSUE_BODY_LIMIT: usize = 1500;
 /// Maximum title length.
 pub const ISSUE_TITLE_LIMIT: usize = 120;
+/// A bundle URL longer than this is not rendered as a human link; the full
+/// value remains in the diagnostic JSON block and the uploaded bundle.
+const MAX_RENDERED_BUNDLE_URL: usize = 600;
 
 /// Fill-in variables for the fixed issue template.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,11 +42,12 @@ pub fn render_issue(
     let title = render_title(report);
     let labels = render_labels(report);
 
-    let summary = clip_bytes(first_line(&report.summary), 240);
+    let summary = clip_sentence(first_line(&report.summary), 240);
     let environment = render_environment(report);
     let happened = render_what_happened(report);
-    let bundle_slot = clip_bytes(&render_bundle_slot(bundle), 240);
-    let redaction = clip_bytes(&render_redaction_notes(&report.redaction), 140);
+    // The bundle link must never be clipped: a truncated URL is a dead link.
+    let bundle_slot = render_bundle_slot(bundle);
+    let redaction = render_redaction_notes(&report.redaction);
 
     // Measure the template with an empty JSON slot, then render it once with
     // the fitted JSON. This avoids searching template text for a placeholder
@@ -83,8 +87,8 @@ pub fn render_issue(
 /// A URL-safe fallback when the fixed template exceeds the prefill budget.
 /// The full evidence remains in the uploaded bundle.
 fn render_compact_body(report: &DiagnosticReport, bundle: Option<&BundleLink>) -> Result<String> {
-    let summary = clip_bytes(first_line(&report.summary), 120);
-    let bundle_slot = clip_bytes(&render_bundle_slot(bundle), 160);
+    let summary = clip_sentence(first_line(&report.summary), 120);
+    let bundle_slot = render_compact_bundle_slot(bundle);
     let redaction = "已脱敏并省略敏感内容。";
     let overhead = render_template(&summary, "", "", &bundle_slot, redaction, "").len();
     let budget = ISSUE_BODY_LIMIT.saturating_sub(overhead).max(2);
@@ -93,9 +97,12 @@ fn render_compact_body(report: &DiagnosticReport, bundle: Option<&BundleLink>) -
     if body.len() <= ISSUE_BODY_LIMIT {
         return Ok(body);
     }
+    // The final fallback still keeps the Markdown bundle link and the
+    // machine-readable block so neither the user nor `gh` loses the evidence.
     Ok(format!(
-        "<!-- cursor-byok-diagnostic:v1 -->\n## 概要\n{}\n\n## 诊断数据\n<!-- CURSOR_BYOK_DIAGNOSTIC_START -->\n```json\n{{\"schemaVersion\":1,\"errorCode\":\"{}\",\"truncated\":true}}\n```\n<!-- CURSOR_BYOK_DIAGNOSTIC_END -->\n",
-        clip_bytes(&summary, 80),
+        "<!-- cursor-byok-diagnostic:v1 -->\n## 概要\n{}\n\n## 诊断包\n{}\n\n## 诊断数据\n<!-- CURSOR_BYOK_DIAGNOSTIC_START -->\n```json\n{{\"schemaVersion\":1,\"errorCode\":\"{}\",\"truncated\":true}}\n```\n<!-- CURSOR_BYOK_DIAGNOSTIC_END -->\n",
+        clip_sentence(&summary, 80),
+        bundle_slot,
         report.error_code,
     ))
 }
@@ -186,14 +193,14 @@ fn render_what_happened(report: &DiagnosticReport) -> String {
         lines.push(format!("- 类型：{}", clip_bytes(kind, 200)));
     }
     if let Some(message) = error.get("message").and_then(Value::as_str) {
-        lines.push(format!("- 信息：{}", clip_bytes(message, 800)));
+        lines.push(format!("- 信息：{}", clip_sentence(message, 800)));
     }
     if let Some(chain) = error.get("chain").and_then(Value::as_array) {
         let items: Vec<&str> = chain.iter().filter_map(Value::as_str).take(5).collect();
         if !items.is_empty() {
             lines.push("- 错误链：".to_string());
             for item in items {
-                lines.push(format!("  - {}", clip_bytes(item, 300)));
+                lines.push(format!("  - {}", clip_sentence(item, 300)));
             }
         }
     }
@@ -207,9 +214,9 @@ fn render_what_happened(report: &DiagnosticReport) -> String {
 fn render_bundle_slot(bundle: Option<&BundleLink>) -> String {
     match bundle {
         Some(bundle) => format!(
-            "诊断包：{}（SHA-256 `{}`，{} 过期，30 天后自动删除）",
-            clip_bytes(&bundle.url, 300),
-            clip_bytes(&bundle.sha256, 80),
+            "{}\n- SHA-256：`{}`\n- 过期时间：{}（30 天后自动删除）",
+            bundle_markdown_link(&bundle.url),
+            bundle.sha256,
             bundle
                 .expires_at
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -219,31 +226,69 @@ fn render_bundle_slot(bundle: Option<&BundleLink>) -> String {
     }
 }
 
+fn render_compact_bundle_slot(bundle: Option<&BundleLink>) -> String {
+    match bundle {
+        Some(bundle) => bundle_markdown_link(&bundle.url),
+        None => "诊断包将在创建 Issue 前上传（30 天后自动删除）。".to_string(),
+    }
+}
+
+/// Renders an explicit Markdown link so the URL cannot absorb the following
+/// Chinese punctuation as part of an autolink. The URL itself is never
+/// truncated; an unusable URL falls back to the JSON block.
+fn bundle_markdown_link(url: &str) -> String {
+    let url = url.trim();
+    let usable = (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= MAX_RENDERED_BUNDLE_URL
+        && !url
+            .chars()
+            .any(|character| matches!(character, '<' | '>' | '\n' | '\r'));
+    if usable {
+        format!("诊断包：[下载诊断包](<{url}>)")
+    } else {
+        "诊断包链接不可用，完整地址见诊断数据 JSON。".to_string()
+    }
+}
+
 fn render_redaction_notes(redaction: &Value) -> String {
-    let join = |key: &str| {
-        redaction
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            })
-            .unwrap_or_default()
-    };
     format!(
         "- 已脱敏：{}\n- 已省略：{}\n- {}",
-        join("applied"),
-        join("omitted"),
-        redaction
-            .get("notes")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(Value::as_str)
-            .unwrap_or("diagnostic bundle is redacted before upload")
+        redaction_items(redaction, "applied"),
+        redaction_items(redaction, "omitted"),
+        clip_sentence(
+            redaction
+                .get("notes")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .unwrap_or("diagnostic bundle is redacted before upload"),
+            200,
+        )
     )
+}
+
+/// Caps a redaction list by complete items, never by bytes.
+fn redaction_items(redaction: &Value, key: &str) -> String {
+    const MAX_ITEMS: usize = 6;
+    let items = redaction
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if items.is_empty() {
+        return "无".to_string();
+    }
+    let total = items.len();
+    let shown = items
+        .into_iter()
+        .take(MAX_ITEMS)
+        .collect::<Vec<_>>()
+        .join("、");
+    if total > MAX_ITEMS {
+        format!("{shown} 等")
+    } else {
+        shown
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -295,6 +340,30 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
     let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     clipped.push('…');
+    clipped
+}
+
+/// Truncates at the last complete sentence inside the byte budget and points
+/// to the bundle instead of ending mid-word.
+fn clip_sentence(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text[..end]
+        .char_indices()
+        .filter(|(_, character)| matches!(*character, '。' | '！' | '？' | '.' | '!' | '?' | '\n'))
+        .map(|(index, character)| index + character.len_utf8())
+        .next_back()
+        .unwrap_or(end);
+    let mut clipped = text[..cut].trim_end().to_string();
+    if clipped.is_empty() {
+        return clip_bytes(text, max_bytes);
+    }
+    clipped.push_str("（已截断，完整内容见诊断包）");
     clipped
 }
 
@@ -432,11 +501,90 @@ mod tests {
         )
         .unwrap()
         .body;
-        assert!(body.contains(&bundle.url));
+        assert!(body.contains(&format!("](<{}>)", bundle.url)));
         let parsed: Value = serde_json::from_str(extract_between_markers(&body).unwrap()).unwrap();
         assert_eq!(parsed["bundle"]["url"], bundle.url);
         assert_eq!(parsed["bundle"]["sha256"], "abc123");
         assert_eq!(parsed["bundle"]["expiresAt"], "2026-12-11T12:34:56Z");
+    }
+
+    #[test]
+    fn a_long_bundle_url_is_not_truncated_and_stays_a_markdown_link() {
+        let url = format!("https://diag.example/r/{}", "a".repeat(280));
+        let bundle = BundleLink {
+            url: url.clone(),
+            sha256: "abc123".to_string(),
+            expires_at: at("2026-12-11T12:34:56Z"),
+        };
+        let mut report = test_report(DiagnosticCode::Sync);
+        report.summary = "summary sentence. ".repeat(50);
+        report.error = serde_json::json!({
+            "kind": "sync",
+            "message": "m".repeat(4_000),
+        });
+        let body = render_issue(&report, Some(&bundle), "ApexGP/cursor-byok")
+            .unwrap()
+            .body;
+        assert!(
+            body.len() <= ISSUE_BODY_LIMIT,
+            "body is {} bytes",
+            body.len()
+        );
+        assert!(
+            body.contains(&format!("](<{url}>)")),
+            "the full URL must survive compaction: {body}"
+        );
+        assert!(body.contains("CURSOR_BYOK_DIAGNOSTIC_START"));
+        let parsed: Value = serde_json::from_str(extract_between_markers(&body).unwrap()).unwrap();
+        assert_eq!(parsed["bundle"]["url"], url);
+    }
+
+    #[test]
+    fn redaction_notes_are_cut_at_item_boundaries() {
+        let mut report = test_report(DiagnosticCode::Sync);
+        report.redaction = serde_json::json!({
+            "applied": (0..12).map(|index| format!("field-{index}")).collect::<Vec<_>>(),
+            "omitted": (0..12).map(|index| format!("omit-{index}")).collect::<Vec<_>>(),
+            "notes": ["a complete note."],
+        });
+        let body = render_issue(&report, None, "ApexGP/cursor-byok")
+            .unwrap()
+            .body;
+        let section = body.split("## 脱敏与缺失说明").nth(1).unwrap_or("");
+        assert!(
+            !section.contains('…'),
+            "redaction was cut mid-item: {section}"
+        );
+        assert!(section.contains("等"));
+        assert!(!section.contains("field-6"));
+    }
+
+    #[test]
+    fn compact_body_keeps_the_bundle_link() {
+        let bundle = BundleLink {
+            url: "https://diag.example/r/r-20261111-0123456789abcdef".to_string(),
+            sha256: "abc123".to_string(),
+            expires_at: at("2026-12-11T12:34:56Z"),
+        };
+        let mut report = test_report(DiagnosticCode::Sync);
+        report.summary = "摘".repeat(2_000);
+        report.error = serde_json::json!({
+            "kind": "sqlite",
+            "message": "m".repeat(20_000),
+            "chain": (0..50).map(|index| format!("chain-{index}-{}", "c".repeat(500))).collect::<Vec<_>>(),
+        });
+        let body = render_issue(&report, Some(&bundle), "ApexGP/cursor-byok")
+            .unwrap()
+            .body;
+        assert!(
+            body.len() <= ISSUE_BODY_LIMIT,
+            "body is {} bytes",
+            body.len()
+        );
+        assert!(body.contains(
+            "诊断包：[下载诊断包](<https://diag.example/r/r-20261111-0123456789abcdef>)"
+        ));
+        assert!(body.contains("CURSOR_BYOK_DIAGNOSTIC_START"));
     }
 
     #[test]
