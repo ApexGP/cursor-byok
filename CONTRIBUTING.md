@@ -62,6 +62,11 @@ npm --prefix apps/desktop install
 | `make build-desktop` | Build Tauri installers |
 | `make build-docker` | Build the container image |
 
+Tauri's dev watcher watches every Cargo workspace member and honors only
+`.taurignore`, not `.gitignore`. The root `.taurignore` excludes OS metadata
+(`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`) so Finder or Explorer writes do
+not rebuild the app. Restart `make dev-desktop` after changing it.
+
 `make check` is the minimum local gate: formatting, workspace Clippy and tests,
 the frontend check, and release-script tests. CI repeats those on Linux and
 additionally runs:

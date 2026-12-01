@@ -1,0 +1,7 @@
+# Tauri's dev watcher watches every Cargo workspace member and only honors
+# .taurignore (it does not read .gitignore). Finder/Explorer metadata changes
+# must not rebuild the app.
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
