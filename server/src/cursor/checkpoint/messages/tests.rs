@@ -1,6 +1,7 @@
 //! Verifies stable checkpoint Message encoding and recovery behavior.
 use std::collections::HashSet;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
 use crate::model::{
@@ -8,7 +9,9 @@ use crate::model::{
     ProjectedMessage, ProviderReplayState, Role, ToolCall, ToolResultContent, ToolRoundAssistant,
 };
 
-use super::{decode, decode_pending, encode::wire_message, staged_tool_round};
+use super::{
+    decode, decode_pending, encode::wire_message, staged_tool_round, REPLAY_ENVELOPE_PREFIX,
+};
 
 #[test]
 fn pending_tool_round_is_one_complete_assistant_message_and_round_trips() {
@@ -268,4 +271,202 @@ fn opaque_cursor_reasoning_signature_round_trips_without_decoding() {
     let projected = project_messages(&[message]).unwrap();
     let encoded = wire_message(&projected[0], "model", None).unwrap();
     assert_eq!(encoded["content"][0]["signature"], signature);
+}
+
+#[test]
+fn cursor_image_decoding_accepts_the_stored_shapes() {
+    let bytes = vec![
+        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 0,
+    ];
+    let encoded = STANDARD.encode(&bytes);
+    let cases = [
+        json!({"type":"image","image":encoded.clone(),"mimeType":"image/png"}),
+        json!({"type":"image","data":encoded.clone(),"mimeType":"image/png"}),
+        json!({"type":"image","image":format!("data:image/png;base64,{encoded}")}),
+        json!({"type":"image","image":{"__type":"Uint8Array","hex":hex::encode(&bytes)}}),
+    ];
+    for part in cases {
+        let wire = json!({"role":"user","id":"image","content":[part]});
+        let message = decode(
+            serde_json::to_vec(&wire).unwrap().as_slice(),
+            "cursor-root:image".into(),
+        )
+        .unwrap();
+        let MessageContent::Parts { parts } = &message.content else {
+            panic!("expected image parts");
+        };
+        assert_eq!(
+            parts[0],
+            ContentPart::Image {
+                mime_type: "image/png".into(),
+                data: bytes.clone(),
+            }
+        );
+    }
+}
+
+#[test]
+fn cursor_image_decoding_sniffs_missing_or_non_image_mime() {
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0];
+    let wire = json!({
+        "role": "user",
+        "id": "image",
+        "content": [{
+            "type": "image",
+            "data": STANDARD.encode(&jpeg),
+            "mimeType": "application/octet-stream",
+        }],
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:image".into(),
+    )
+    .unwrap();
+    let MessageContent::Parts { parts } = &message.content else {
+        panic!("expected image parts");
+    };
+    assert_eq!(
+        parts[0],
+        ContentPart::Image {
+            mime_type: "image/jpeg".into(),
+            data: jpeg,
+        }
+    );
+}
+
+#[test]
+fn cursor_image_without_bytes_is_rejected() {
+    let wire = json!({
+        "role": "user",
+        "id": "image",
+        "content": [{"type": "image", "mimeType": "image/png"}],
+    });
+    assert!(decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:image".into(),
+    )
+    .is_err());
+}
+
+#[test]
+fn multiple_opaque_reasoning_signatures_round_trip_as_separate_parts() {
+    let wire = json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {"type": "reasoning", "text": "first ", "signature": "sig-1"},
+            {"type": "reasoning", "text": "second", "signature": "sig-2"},
+        ],
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:multi-signature".into(),
+    )
+    .unwrap();
+    let MessageContent::Assistant {
+        thinking,
+        replay_state,
+        ..
+    } = &message.content
+    else {
+        panic!("expected assistant");
+    };
+    assert_eq!(thinking, "first second");
+    assert_eq!(
+        replay_state.as_ref().unwrap().provider_kind,
+        "cursor_opaque"
+    );
+
+    let projected = project_messages(&[message]).unwrap();
+    let encoded = wire_message(&projected[0], "model", None).unwrap();
+    let content = encoded["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["text"], "first second");
+    assert_eq!(content[0]["signature"], "sig-1");
+    assert_eq!(content[1]["text"], "");
+    assert_eq!(content[1]["signature"], "sig-2");
+}
+
+fn replay_envelope(state: &ProviderReplayState) -> String {
+    format!(
+        "{REPLAY_ENVELOPE_PREFIX}{}",
+        STANDARD.encode(serde_json::to_vec(state).unwrap())
+    )
+}
+
+fn decode_merged_signatures(
+    first: &ProviderReplayState,
+    second: &ProviderReplayState,
+) -> ProviderReplayState {
+    let wire = json!({
+        "role": "assistant",
+        "id": "1",
+        "content": [
+            {"type": "reasoning", "text": "one", "signature": replay_envelope(first)},
+            {"type": "reasoning", "text": "two", "signature": replay_envelope(second)},
+        ],
+    });
+    let message = decode(
+        serde_json::to_vec(&wire).unwrap().as_slice(),
+        "cursor-root:merged-signature".into(),
+    )
+    .unwrap();
+    let MessageContent::Assistant {
+        thinking,
+        replay_state,
+        ..
+    } = &message.content
+    else {
+        panic!("expected assistant");
+    };
+    assert_eq!(thinking, "onetwo");
+    replay_state.as_ref().unwrap().clone()
+}
+
+#[test]
+fn multiple_provider_signatures_merge_into_one_state() {
+    let state = decode_merged_signatures(
+        &ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: json!({"blocks": [{"type": "thinking", "signature": "a"}]}),
+        },
+        &ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: json!({"blocks": [{"type": "thinking", "signature": "b"}]}),
+        },
+    );
+    assert_eq!(state.provider_kind, "anthropic");
+    assert_eq!(state.value["blocks"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn chat_reasoning_content_signatures_concatenate() {
+    let state = decode_merged_signatures(
+        &ProviderReplayState {
+            provider_kind: "openai_chat".into(),
+            value: json!({"reasoning_content": "a"}),
+        },
+        &ProviderReplayState {
+            provider_kind: "openai_chat".into(),
+            value: json!({"reasoning_content": "b"}),
+        },
+    );
+    assert_eq!(state.provider_kind, "openai_chat");
+    assert_eq!(state.value["reasoning_content"], "ab");
+}
+
+#[test]
+fn responses_reasoning_items_merge() {
+    let state = decode_merged_signatures(
+        &ProviderReplayState {
+            provider_kind: "openai_responses".into(),
+            value: json!({"items": [{"id": "1"}]}),
+        },
+        &ProviderReplayState {
+            provider_kind: "openai_responses".into(),
+            value: json!({"items": [{"id": "2"}]}),
+        },
+    );
+    assert_eq!(state.provider_kind, "openai_responses");
+    assert_eq!(state.value["items"].as_array().unwrap().len(), 2);
 }

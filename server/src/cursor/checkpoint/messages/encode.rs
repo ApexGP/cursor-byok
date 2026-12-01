@@ -6,8 +6,8 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     model::{
-        project_messages, CanonicalMessage, ContentPart, ProjectedContent, ProjectedMessage, Role,
-        ToolCall, ToolCallContent, ToolRoundAssistant,
+        opaque_signatures, project_messages, CanonicalMessage, ContentPart, ProjectedContent,
+        ProjectedMessage, Role, ToolCall, ToolCallContent, ToolRoundAssistant,
     },
     Error, Result,
 };
@@ -215,16 +215,46 @@ fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
             calls,
         } => {
             let mut parts = Vec::new();
-            if !thinking.is_empty() || replay_state.is_some() {
-                let mut reasoning = json!({
-                    "type": "reasoning",
-                    "text": thinking,
-                    "providerOptions": {"cursor": {"modelName": model}},
-                });
-                if let Some(replay_state) = replay_state {
-                    reasoning["signature"] = Value::String(encode_replay_state(replay_state)?);
+            match replay_state {
+                Some(state) if state.provider_kind == "cursor_opaque" => {
+                    let signatures = opaque_signatures(state);
+                    if signatures.is_empty() {
+                        if !thinking.is_empty() {
+                            parts.push(json!({
+                                "type": "reasoning",
+                                "text": thinking,
+                                "providerOptions": {"cursor": {"modelName": model}},
+                            }));
+                        }
+                    } else {
+                        for (index, signature) in signatures.iter().enumerate() {
+                            parts.push(json!({
+                                "type": "reasoning",
+                                "text": if index == 0 { thinking.as_str() } else { "" },
+                                "providerOptions": {"cursor": {"modelName": model}},
+                                "signature": signature,
+                            }));
+                        }
+                    }
                 }
-                parts.push(reasoning);
+                Some(state) => {
+                    let mut reasoning = json!({
+                        "type": "reasoning",
+                        "text": thinking,
+                        "providerOptions": {"cursor": {"modelName": model}},
+                    });
+                    reasoning["signature"] = Value::String(encode_replay_state(state)?);
+                    parts.push(reasoning);
+                }
+                None => {
+                    if !thinking.is_empty() {
+                        parts.push(json!({
+                            "type": "reasoning",
+                            "text": thinking,
+                            "providerOptions": {"cursor": {"modelName": model}},
+                        }));
+                    }
+                }
             }
             if !text.is_empty() {
                 parts.push(json!({"type":"text", "text":text}));

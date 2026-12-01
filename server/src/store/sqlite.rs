@@ -2,8 +2,11 @@
 use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    SqlitePool,
+    sqlite::{
+        SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions,
+        SqliteSynchronous,
+    },
+    Connection, SqlitePool,
 };
 
 use crate::Result;
@@ -29,6 +32,9 @@ impl Store {
         let database_path = options.get_filename().to_owned();
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
+            .after_release(|connection, _metadata| {
+                Box::pin(async move { Ok(connection_can_be_reused(connection).await) })
+            })
             .connect_with(options)
             .await?;
         migrations::run(&pool, &database_path).await?;
@@ -49,4 +55,43 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// A cancelled turn can return a pooled connection while sqlx still tracks an
+/// open transaction. Reusing it makes the next `begin_with` fail with
+/// "non-zero transaction depth" and leaves the write lock held. Roll back if
+/// possible; if the tracked depth does not clear, close the connection instead
+/// of returning it to the pool.
+async fn connection_can_be_reused(connection: &mut SqliteConnection) -> bool {
+    if !connection.is_in_transaction() {
+        return true;
+    }
+    if sqlx::query("ROLLBACK")
+        .execute(&mut *connection)
+        .await
+        .is_ok()
+        && !connection.is_in_transaction()
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_clean_connection_is_reused() {
+        let mut connection = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        assert!(connection_can_be_reused(&mut connection).await);
+    }
+
+    #[tokio::test]
+    async fn a_leaked_transaction_is_not_reused() {
+        let mut connection = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(!connection_can_be_reused(&mut transaction).await);
+        let _ = transaction.rollback().await;
+    }
 }

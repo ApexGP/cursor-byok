@@ -49,6 +49,101 @@ pub struct ProviderReplayState {
     pub value: Value,
 }
 
+/// Folds a second reasoning signature into the single provider-replay slot.
+/// Cursor histories written by one model can carry several signed reasoning
+/// parts; dropping the later states would break provider replay, so same-kind
+/// states are merged. Different providers in one assistant message are not
+/// expected and keep the first state.
+pub(crate) fn merge_replay_state(
+    target: &mut Option<ProviderReplayState>,
+    incoming: ProviderReplayState,
+) {
+    let Some(existing) = target.as_mut() else {
+        *target = Some(incoming);
+        return;
+    };
+    if existing.provider_kind != incoming.provider_kind {
+        return;
+    }
+    match existing.provider_kind.as_str() {
+        "anthropic" => append_state_array(existing, incoming, "blocks"),
+        "openai_responses" => append_state_array(existing, incoming, "items"),
+        "openai_chat" => append_state_text(existing, incoming, "reasoning_content"),
+        "cursor_opaque" => {
+            let mut signatures = opaque_signatures(existing);
+            signatures.extend(opaque_signatures(&incoming));
+            if let Some(state) = opaque_replay_state(signatures) {
+                *existing = state;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cursor-opaque signatures have no provider meaning, so they are kept in
+/// order and re-emitted as separate reasoning parts. A single signature keeps
+/// the historical string shape.
+pub(crate) fn opaque_replay_state(signatures: Vec<String>) -> Option<ProviderReplayState> {
+    match signatures.len() {
+        0 => None,
+        1 => Some(ProviderReplayState {
+            provider_kind: "cursor_opaque".into(),
+            value: Value::String(signatures.into_iter().next().unwrap_or_default()),
+        }),
+        _ => Some(ProviderReplayState {
+            provider_kind: "cursor_opaque".into(),
+            value: Value::Array(signatures.into_iter().map(Value::String).collect()),
+        }),
+    }
+}
+
+pub(crate) fn opaque_signatures(state: &ProviderReplayState) -> Vec<String> {
+    if state.provider_kind != "cursor_opaque" {
+        return Vec::new();
+    }
+    match &state.value {
+        Value::String(signature) => vec![signature.clone()],
+        Value::Array(values) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn append_state_array(
+    existing: &mut ProviderReplayState,
+    incoming: ProviderReplayState,
+    key: &str,
+) {
+    let Some(target) = existing.value.get_mut(key).and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(items) = incoming.value.get(key).and_then(Value::as_array) {
+        target.extend(items.iter().cloned());
+    }
+}
+
+fn append_state_text(existing: &mut ProviderReplayState, incoming: ProviderReplayState, key: &str) {
+    let Some(text) = incoming.value.get(key).and_then(Value::as_str) else {
+        return;
+    };
+    let Some(object) = existing.value.as_object_mut() else {
+        return;
+    };
+    match object.get(key).and_then(Value::as_str) {
+        Some(current) => {
+            let mut joined = current.to_string();
+            joined.push_str(text);
+            object.insert(key.into(), Value::String(joined));
+        }
+        None => {
+            object.insert(key.into(), Value::String(text.into()));
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {

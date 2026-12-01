@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 use super::{
-    normalize_tool_name, CanonicalMessage, ContentPart, MessageContent, ProviderReplayState, Role,
-    ToolCallContent, ToolResultContent,
+    merge_replay_state, normalize_tool_name, CanonicalMessage, ContentPart, MessageContent,
+    ProviderReplayState, Role, ToolCallContent, ToolResultContent,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -84,12 +84,8 @@ fn project_tool_round(
         }
         text.push_str(part_text);
         thinking.push_str(part_thinking);
-        if replay_state.is_none() {
-            replay_state = part_replay.clone();
-        } else if part_replay.is_some() {
-            return Err(Error::Protocol(
-                "tool round repeats provider replay state".into(),
-            ));
+        if let Some(part_replay) = part_replay {
+            merge_replay_state(&mut replay_state, part_replay.clone());
         }
         calls.extend(part_calls.iter().map(normalized_tool_call));
         cursor += 1;
@@ -98,7 +94,10 @@ fn project_tool_round(
             let MessageContent::ToolResult(result) = &messages[cursor].content else {
                 break;
             };
-            if !calls.iter().any(|call| call.call_id == result.call_id) {
+            if !calls
+                .iter()
+                .any(|call| call_id_matches(&call.call_id, &result.call_id))
+            {
                 break;
             }
             if !result_ids.insert(result.call_id.clone()) {
@@ -113,26 +112,37 @@ fn project_tool_round(
     }
 
     calls.sort_by_key(|call| call.index);
-    for call in &calls {
-        if !result_ids.contains(&call.call_id) {
-            return Err(Error::Protocol(format!(
-                "assistant tool call has no result call_id: {}",
-                call.call_id
-            )));
-        }
+    let mut paired_calls = Vec::with_capacity(calls.len());
+    for mut call in calls {
+        let Some(result) = results
+            .iter()
+            .find(|(_, result)| call_id_matches(&call.call_id, &result.call_id))
+        else {
+            continue;
+        };
+        // Interrupted Cursor turns can store two ids in one field. The
+        // provider transcript must use the id the result was stored under.
+        call.call_id = result.1.call_id.clone();
+        paired_calls.push(call);
     }
 
     let mut output = Vec::with_capacity(results.len() + 1);
-    output.push(ProjectedMessage {
-        message_id: messages[start].message_id.clone(),
-        role: Role::Assistant,
-        content: ProjectedContent::Assistant {
-            text,
-            thinking,
-            replay_state,
-            calls,
-        },
-    });
+    if !paired_calls.is_empty()
+        || !text.is_empty()
+        || !thinking.is_empty()
+        || replay_state.is_some()
+    {
+        output.push(ProjectedMessage {
+            message_id: messages[start].message_id.clone(),
+            role: Role::Assistant,
+            content: ProjectedContent::Assistant {
+                text,
+                thinking,
+                replay_state,
+                calls: paired_calls,
+            },
+        });
+    }
     output.extend(
         results
             .into_iter()
@@ -171,6 +181,12 @@ fn project_message(message: &CanonicalMessage) -> ProjectedMessage {
     }
 }
 
+fn call_id_matches(call_id: &str, result_id: &str) -> bool {
+    call_id == result_id
+        || call_id.split_whitespace().any(|token| token == result_id)
+        || result_id.split_whitespace().any(|token| token == call_id)
+}
+
 fn normalized_tool_call(call: &ToolCallContent) -> ToolCallContent {
     let mut call = call.clone();
     call.name = normalize_tool_name(&call.name);
@@ -188,6 +204,97 @@ mod tests {
     use super::*;
     use crate::model::Origin;
     use serde_json::json;
+
+    fn assistant_with_calls(call_ids: &[&str]) -> CanonicalMessage {
+        CanonicalMessage {
+            message_id: "assistant".into(),
+            role: Role::Assistant,
+            origin: Origin::Assistant,
+            content: MessageContent::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                tool_round_id: Some(crate::model::ToolRoundId::new("round")),
+                replay_state: None,
+                tool_calls: call_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call_id)| ToolCallContent {
+                        index,
+                        call_id: (*call_id).into(),
+                        name: "Read".into(),
+                        arguments: json!({}),
+                    })
+                    .collect(),
+            },
+            runtime_event_id: None,
+        }
+    }
+
+    fn tool_message(call_id: &str) -> CanonicalMessage {
+        CanonicalMessage {
+            message_id: format!("result-{call_id}"),
+            role: Role::Tool,
+            origin: Origin::Tool,
+            content: MessageContent::ToolResult(ToolResultContent {
+                call_id: call_id.into(),
+                name: "Read".into(),
+                content: "ok".into(),
+                is_error: false,
+                image: None,
+                provider_parts: Vec::new(),
+            }),
+            runtime_event_id: None,
+        }
+    }
+
+    #[test]
+    fn unpaired_tool_calls_are_dropped_instead_of_failing_the_turn() {
+        let messages = [
+            assistant_with_calls(&["call-1", "call-2"]),
+            tool_message("call-1"),
+        ];
+        let projected = project_messages(&messages).unwrap();
+        assert_eq!(projected.len(), 2);
+        let ProjectedContent::Assistant { calls, .. } = &projected[0].content else {
+            panic!("expected assistant projection");
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id, "call-1");
+    }
+
+    #[test]
+    fn an_assistant_with_only_an_orphan_call_is_dropped() {
+        let messages = [assistant_with_calls(&["call-2"])];
+        assert!(project_messages(&messages).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tool_call_id_split_across_lines_matches_its_result() {
+        let messages = [
+            assistant_with_calls(&["call-1\nfc_1"]),
+            tool_message("fc_1"),
+        ];
+        let projected = project_messages(&messages).unwrap();
+        let ProjectedContent::Assistant { calls, .. } = &projected[0].content else {
+            panic!("expected assistant projection");
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id, "fc_1");
+        let ProjectedContent::ToolResult(result) = &projected[1].content else {
+            panic!("expected tool result");
+        };
+        assert_eq!(result.call_id, "fc_1");
+    }
+
+    #[test]
+    fn duplicate_tool_results_are_still_rejected() {
+        let messages = [
+            assistant_with_calls(&["call-1"]),
+            tool_message("call-1"),
+            tool_message("call-1"),
+        ];
+        assert!(project_messages(&messages).is_err());
+    }
 
     #[test]
     fn tool_names_are_normalized_before_provider_dispatch() {

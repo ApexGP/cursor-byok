@@ -4,8 +4,9 @@ use serde_json::Value;
 
 use crate::{
     model::{
-        CanonicalMessage, ContentPart, MessageContent, Origin, RecoveredToolRound, Role, ToolCall,
-        ToolCallContent, ToolResultContent, ToolRoundAssistant, ToolRoundId,
+        merge_replay_state, opaque_replay_state, opaque_signatures, CanonicalMessage, ContentPart,
+        MessageContent, Origin, RecoveredToolRound, Role, ToolCall, ToolCallContent,
+        ToolResultContent, ToolRoundAssistant, ToolRoundId,
     },
     store::BlobId,
     Error, Result,
@@ -146,16 +147,7 @@ fn decode_text(value: &Value) -> Result<MessageContent> {
             Some("text") => Ok(ContentPart::Text {
                 text: required_string(part, "text")?.into(),
             }),
-            Some("image") => {
-                let mime_type = required_string(part, "mimeType")?;
-                let encoded = required_string(part, "image")?;
-                Ok(ContentPart::Image {
-                    mime_type: mime_type.into(),
-                    data: STANDARD.decode(encoded).map_err(|error| {
-                        Error::Protocol(format!("invalid Cursor image base64: {error}"))
-                    })?,
-                })
-            }
+            Some("image") => decode_image(part),
             Some(kind) => Err(Error::Protocol(format!(
                 "unsupported Cursor message content part: {kind}"
             ))),
@@ -172,6 +164,7 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
     let mut thinking = String::new();
     let mut calls = Vec::new();
     let mut replay_state = None;
+    let mut opaque = Vec::new();
     for part in value
         .get("content")
         .and_then(Value::as_array)
@@ -185,12 +178,12 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
             Some("reasoning") => {
                 thinking.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
                 if let Some(signature) = part.get("signature").and_then(Value::as_str) {
-                    if replay_state.is_some() {
-                        return Err(Error::Protocol(
-                            "Cursor assistant has multiple reasoning signatures".into(),
-                        ));
+                    let state = decode_replay_state(signature)?;
+                    if state.provider_kind == "cursor_opaque" {
+                        opaque.extend(opaque_signatures(&state));
+                    } else {
+                        merge_replay_state(&mut replay_state, state);
                     }
-                    replay_state = Some(decode_replay_state(signature)?);
                 }
             }
             Some("tool-call") => calls.push(ToolCallContent {
@@ -201,6 +194,9 @@ fn decode_assistant(value: &Value, internal_id: &str) -> Result<MessageContent> 
             }),
             _ => {}
         }
+    }
+    if replay_state.is_none() {
+        replay_state = opaque_replay_state(opaque);
     }
     Ok(MessageContent::Assistant {
         text,
@@ -249,6 +245,77 @@ fn decode_tool_result(value: &Value) -> Result<ToolResultContent> {
         image: None,
         provider_parts: Vec::new(),
     })
+}
+
+fn decode_image(part: &Value) -> Result<ContentPart> {
+    let (data, payload_mime) = decode_image_bytes(part)?;
+    let declared = part
+        .get("mimeType")
+        .or_else(|| part.get("mediaType"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mime| mime.starts_with("image/"));
+    let mime_type = declared
+        .map(str::to_string)
+        .or_else(|| payload_mime.map(str::to_string))
+        .or_else(|| sniff_image_mime(&data).map(str::to_string))
+        .ok_or_else(|| Error::Protocol("Cursor image has no image MIME type".into()))?;
+    Ok(ContentPart::Image { mime_type, data })
+}
+
+/// Cursor stores image parts in three shapes: a base64 `image` string, a
+/// base64 `data` string, or a `{ "__type": "Uint8Array", "hex": ... }` object.
+fn decode_image_bytes(part: &Value) -> Result<(Vec<u8>, Option<&str>)> {
+    if let Some(image) = part.get("image") {
+        if let Some(encoded) = image.as_str() {
+            let (payload, mime) = split_data_url(encoded);
+            return Ok((decode_image_base64(payload)?, mime));
+        }
+        if let Some(hex) = image.get("hex").and_then(Value::as_str) {
+            return hex::decode(hex.trim())
+                .map(|data| (data, None))
+                .map_err(|error| Error::Protocol(format!("invalid Cursor image hex: {error}")));
+        }
+    }
+    if let Some(encoded) = part.get("data").and_then(Value::as_str) {
+        let (payload, mime) = split_data_url(encoded);
+        return Ok((decode_image_base64(payload)?, mime));
+    }
+    Err(Error::Protocol("Cursor message is missing image".into()))
+}
+
+fn split_data_url(encoded: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = encoded.strip_prefix("data:") {
+        if let Some((metadata, payload)) = rest.split_once(',') {
+            let mime = metadata
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|mime| mime.starts_with("image/"));
+            return (payload, mime);
+        }
+    }
+    (encoded, None)
+}
+
+fn decode_image_base64(encoded: &str) -> Result<Vec<u8>> {
+    STANDARD
+        .decode(encoded.trim())
+        .map_err(|error| Error::Protocol(format!("invalid Cursor image base64: {error}")))
+}
+
+fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 fn required_string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
