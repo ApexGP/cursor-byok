@@ -21,7 +21,7 @@ pub const ISSUE_BODY_LIMIT: usize = 1500;
 pub const ISSUE_TITLE_LIMIT: usize = 120;
 /// A bundle URL longer than this is not rendered as a human link; the full
 /// value remains in the diagnostic JSON block and the uploaded bundle.
-const MAX_RENDERED_BUNDLE_URL: usize = 600;
+const MAX_RENDERED_BUNDLE_URL: usize = 1000;
 
 /// Fill-in variables for the fixed issue template.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +246,7 @@ fn bundle_markdown_link(url: &str) -> String {
     if usable {
         format!("诊断包：[下载诊断包](<{url}>)")
     } else {
-        "诊断包链接不可用，完整地址见诊断数据 JSON。".to_string()
+        "诊断包链接不可用（地址过长或格式无效）。".to_string()
     }
 }
 
@@ -537,6 +537,29 @@ mod tests {
         assert!(body.contains("CURSOR_BYOK_DIAGNOSTIC_START"));
         let parsed: Value = serde_json::from_str(extract_between_markers(&body).unwrap()).unwrap();
         assert_eq!(parsed["bundle"]["url"], url);
+    }
+
+    #[test]
+    fn a_long_but_renderable_bundle_url_keeps_the_link() {
+        let url = format!("https://diag.example/r/{}", "a".repeat(900));
+        let bundle = BundleLink {
+            url: url.clone(),
+            sha256: "abc123".to_string(),
+            expires_at: at("2026-12-11T12:34:56Z"),
+        };
+        let body = render_issue(
+            &test_report(DiagnosticCode::Sync),
+            Some(&bundle),
+            "ApexGP/cursor-byok",
+        )
+        .unwrap()
+        .body;
+        assert!(
+            body.len() <= ISSUE_BODY_LIMIT,
+            "body is {} bytes",
+            body.len()
+        );
+        assert!(body.contains(&format!("](<{url}>)")), "body: {body}");
     }
 
     #[test]
