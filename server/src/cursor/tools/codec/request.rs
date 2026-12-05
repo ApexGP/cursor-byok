@@ -610,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn task_resume_preserves_interrupt() {
+        let call = task_call(json!({
+            "prompt": "stop and follow up",
+            "description": "work",
+            "resume": "agent-1",
+            "interrupt": true,
+        }));
+
+        let message = request(1, &call, &ExecContext::default()).unwrap();
+
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
+        else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::SubagentArgs(args)) = exec.message else {
+            panic!("expected SubagentArgs");
+        };
+        assert_eq!(args.interrupt, Some(true));
+    }
+
+    #[test]
     fn new_task_still_requires_a_model() {
         let call = task_call(json!({
             "prompt": "do work",
