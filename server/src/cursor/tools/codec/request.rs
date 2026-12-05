@@ -129,37 +129,46 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
                 .into(),
             tool_call_id: call.call_id.clone(),
         }),
-        "task" => Message::SubagentArgs(pb::SubagentArgs {
-            tool_call_id: call.call_id.clone(),
-            subagent_type: optional_string("subagent_type").unwrap_or_default(),
-            model_id: string("model")?,
-            prompt: string("prompt")?,
-            readonly: false,
-            resume_agent_id: optional_string("resume"),
-            run_in_background: call
-                .arguments
-                .get("run_in_background")
-                .and_then(Value::as_bool),
-            continuation_config: None,
-            parent_conversation_id: Some(context.conversation_id.clone()),
-            interrupt: call.arguments.get("interrupt").and_then(Value::as_bool),
-            mode: 0,
-            fork_agent_id: None,
-            root_parent_conversation_id: Some(context.root_conversation_id.clone()),
-            selected_context: task_attachments(call),
-            direct_meta_parent_child_subagent: None,
-            environment: match optional_string("environment").as_deref() {
-                Some("cloud") => pb::SubagentExecutionEnvironment::Cloud as i32,
-                Some("local") | None => pb::SubagentExecutionEnvironment::Local as i32,
-                Some(value) => {
-                    return Err(Error::Protocol(format!(
-                        "unknown Task environment: {value}"
-                    )))
-                }
-            },
-            cloud_base_branch: optional_string("cloud_base_branch"),
-            credentials: None,
-        }),
+        "task" => {
+            let resume = optional_string("resume");
+            Message::SubagentArgs(pb::SubagentArgs {
+                tool_call_id: call.call_id.clone(),
+                subagent_type: optional_string("subagent_type").unwrap_or_default(),
+                // Cursor's Task contract omits `model` on resume; the agent
+                // keeps its prior model. New tasks still require one.
+                model_id: if resume.is_some() {
+                    optional_string("model").unwrap_or_default()
+                } else {
+                    string("model")?
+                },
+                prompt: string("prompt")?,
+                readonly: false,
+                resume_agent_id: resume,
+                run_in_background: call
+                    .arguments
+                    .get("run_in_background")
+                    .and_then(Value::as_bool),
+                continuation_config: None,
+                parent_conversation_id: Some(context.conversation_id.clone()),
+                interrupt: call.arguments.get("interrupt").and_then(Value::as_bool),
+                mode: 0,
+                fork_agent_id: None,
+                root_parent_conversation_id: Some(context.root_conversation_id.clone()),
+                selected_context: task_attachments(call),
+                direct_meta_parent_child_subagent: None,
+                environment: match optional_string("environment").as_deref() {
+                    Some("cloud") => pb::SubagentExecutionEnvironment::Cloud as i32,
+                    Some("local") | None => pb::SubagentExecutionEnvironment::Local as i32,
+                    Some(value) => {
+                        return Err(Error::Protocol(format!(
+                            "unknown Task environment: {value}"
+                        )))
+                    }
+                },
+                cloud_base_branch: optional_string("cloud_base_branch"),
+                credentials: None,
+            })
+        }
         "fetchmcpresource" => Message::ReadMcpResourceExecArgs(pb::ReadMcpResourceExecArgs {
             server: string("server")?,
             uri: string("uri")?,
@@ -565,5 +574,50 @@ mod tests {
             panic!("expected ShellStreamArgs");
         };
         assert_eq!(args.command, "ls -la");
+    }
+
+    fn task_call(arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: "task-call".into(),
+            model_call_id: "model-1".into(),
+            name: "Task".into(),
+            arguments_text: String::new(),
+            arguments,
+            argument_error: None,
+        }
+    }
+
+    #[test]
+    fn task_resume_allows_an_omitted_model() {
+        let call = task_call(json!({
+            "prompt": "follow up",
+            "description": "work",
+            "resume": "agent-1",
+        }));
+
+        let message = request(1, &call, &ExecContext::default()).unwrap();
+
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
+        else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::SubagentArgs(args)) = exec.message else {
+            panic!("expected SubagentArgs");
+        };
+        assert!(args.model_id.is_empty());
+        assert_eq!(args.resume_agent_id.as_deref(), Some("agent-1"));
+    }
+
+    #[test]
+    fn new_task_still_requires_a_model() {
+        let call = task_call(json!({
+            "prompt": "do work",
+            "description": "work",
+        }));
+
+        let error = request(1, &call, &ExecContext::default()).unwrap_err();
+
+        assert!(error.to_string().contains("model"), "{error}");
     }
 }
