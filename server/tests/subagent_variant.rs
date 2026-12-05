@@ -48,6 +48,18 @@ fn model_input(model_id: &str, context: u64, effort: &str) -> ModelConfigInput {
 }
 
 fn task_events(call_id: &str) -> Vec<ModelEvent> {
+    task_events_with_model(call_id, None)
+}
+
+fn task_events_with_model(call_id: &str, model: Option<&str>) -> Vec<ModelEvent> {
+    let mut arguments = serde_json::json!({
+        "prompt": "do work",
+        "description": "work",
+        "subagent_type": "generalPurpose",
+    });
+    if let Some(model) = model {
+        arguments["model"] = serde_json::Value::String(model.into());
+    }
     vec![
         ModelEvent::Start {
             model_call_id: "parent-model-call".into(),
@@ -59,8 +71,7 @@ fn task_events(call_id: &str) -> Vec<ModelEvent> {
         },
         ModelEvent::ToolCallArgumentsDelta {
             index: 0,
-            delta: r#"{"prompt":"do work","description":"work","subagent_type":"generalPurpose"}"#
-                .into(),
+            delta: arguments.to_string(),
         },
         ModelEvent::ToolCallEnd { index: 0 },
         ModelEvent::Done(FinishReason::ToolUse),
@@ -380,4 +391,99 @@ async fn child_run_uses_parent_selected_variant_and_does_not_leak() {
     follow_up_acker.abort();
     mismatch_acker.abort();
     root_acker.abort();
+}
+
+#[tokio::test]
+async fn explicit_task_model_alias_overrides_the_subagent_type_default() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let qwen = store
+        .create_model(&model_input("qwen-upstream", 128_000, "high"))
+        .await
+        .unwrap();
+    let deepseek = store
+        .create_model(&model_input("deepseek-upstream", 256_000, "max"))
+        .await
+        .unwrap();
+    let qwen_hash = qwen.model_hash.clone();
+    let deepseek_hash = deepseek.model_hash.clone();
+    let qwen_name = qwen.display_name.clone();
+
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(task_events_with_model("task-call-1", Some(&qwen_name)));
+
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+
+    let parent = registry.get_or_create("parent-request").await.unwrap();
+    let mut parent_output = parent.subscribe();
+    let parent_acker = spawn_acker(parent.clone());
+    let mut parent_seqno = 1i64;
+    let mut request = user_request("parent-conv", "parent-run", "parent-user", &deepseek_hash);
+    request.subagent_model_overrides = vec![pb::SubagentModelOverride {
+        subagent_type: "generalPurpose".into(),
+        selection: Some(pb::subagent_model_override::Selection::Model(
+            pb::RequestedModel {
+                model_id: deepseek_hash.clone(),
+                parameters: vec![parameter("context", "256000"), parameter("effort", "max")],
+                ..Default::default()
+            },
+        )),
+    }];
+    append_run(&parent, 0, request).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut dispatched = None;
+    while dispatched.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "parent Task never dispatched"
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(5), parent_output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            continue;
+        }
+        let Ok(server) = pb::AgentServerMessage::decode(payload) else {
+            continue;
+        };
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                parent
+                    .command(TransportCommand::Append {
+                        seqno: parent_seqno,
+                        message: Box::new(kv_ack(kv.id)),
+                    })
+                    .await
+                    .unwrap();
+                parent_seqno += 1;
+            }
+            Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
+                if let Some(pb::exec_server_message::Message::SubagentArgs(args)) = exec.message {
+                    dispatched = Some(args);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let args = dispatched.expect("Task subagent args");
+    assert_eq!(args.model_id, qwen_hash);
+    assert_ne!(
+        args.model_id, deepseek_hash,
+        "an explicit Task model must override the subagent_type default"
+    );
+
+    parent_acker.abort();
 }

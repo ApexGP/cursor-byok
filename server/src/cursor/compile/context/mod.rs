@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::{
     cursor::{
         protocol::proto::agent::v1 as pb, services::context_sync::RequestContextSynchronizer,
-        tools::runtime::McpRoute,
+        tools::runtime::McpRoute, tools::subagent_models::SubagentModelChoices,
     },
     model::{normalize_tool_name, ToolDefinition},
     store::BlobId,
@@ -230,6 +230,7 @@ pub fn compile_context(
     context: &pb::RequestContext,
     today: &str,
     context_window_tokens: Option<u64>,
+    subagent_models: &SubagentModelChoices,
 ) -> String {
     let mut sections = Vec::new();
     let mut transcripts = None;
@@ -324,6 +325,9 @@ pub fn compile_context(
             "<subagents>\n{}\n</subagents>",
             subagents.join("\n")
         ));
+    }
+    if let Some(section) = subagent_models.section() {
+        sections.push(section);
     }
     if let Some(options) = active_meta_tool_options(context) {
         let namespaces = options
@@ -633,6 +637,20 @@ mod testing;
 mod tests {
     use super::testing::{mcp_descriptor, mcp_tool, rule, skill, typed_rule};
     use super::*;
+    use crate::cursor::tools::subagent_models::SubagentModelChoice;
+
+    fn compile_context_for_test(
+        context: &pb::RequestContext,
+        today: &str,
+        context_window_tokens: Option<u64>,
+    ) -> String {
+        compile_context(
+            context,
+            today,
+            context_window_tokens,
+            &SubagentModelChoices::default(),
+        )
+    }
 
     #[test]
     fn merge_local_rules_appends_and_dedupes_by_content() {
@@ -736,7 +754,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(text.contains("<user_rule>\nALWAYS BODY\n</user_rule>"));
         assert!(text.contains(
             "<agent_rule fullPath=\"/repo/.cursor/rules/rule.mdc\" description=\"API conventions\"/>"
@@ -761,7 +779,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(
             text.contains("<agent_rules>\nRules below are not loaded."),
             "{text}"
@@ -782,7 +800,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(!text.contains("<agent_rules>"), "{text}");
     }
 
@@ -803,7 +821,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(
             text.contains("<agent_skill fullPath=\"$0/tdd/SKILL.md\" />"),
             "{text}"
@@ -828,7 +846,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(
             text.contains("<agent_skill fullPath=\"$0/tdd/SKILL.md\" />"),
             "{text}"
@@ -859,7 +877,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(
             text.contains("fullPath=\"/repo/a&amp;b&quot;c&lt;d&gt;.mdc\""),
             "{text}"
@@ -899,7 +917,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(
             text.contains("<user_rule>\nEMPTY DESCRIPTION\n</user_rule>"),
             "{text}"
@@ -931,7 +949,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert_eq!(text.matches("<agent_rule ").count(), 1, "{text}");
         assert!(text.contains("description=\"first description\""), "{text}");
         assert!(!text.contains("second description"), "{text}");
@@ -944,7 +962,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(!text.contains("<rules>"), "{text}");
         assert!(!text.contains("<user_rule>"), "{text}");
     }
@@ -960,7 +978,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         let rules = text.find("<rules>").expect("rules section");
         let skills = text.find("<agent_skills>").expect("skills section");
         assert!(rules < skills, "{text}");
@@ -989,7 +1007,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(text.contains("<dynamic_tools>"), "{text}");
         assert!(
             text.contains(
@@ -1022,7 +1040,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(
             text.contains("<namespace name=\"solo\" tools=\"only\" source=\"mcp\" />"),
             "{text}"
@@ -1043,7 +1061,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert_eq!(text.matches("<namespace ").count(), 1, "{text}");
         assert!(text.contains("tool_0, tool_1,"), "{text}");
         assert!(text.contains("tool_249"), "{text}");
@@ -1071,7 +1089,7 @@ mod tests {
             ..Default::default()
         };
 
-        let text = compile_context(&context, "2026-11-24", None);
+        let text = compile_context_for_test(&context, "2026-11-24", None);
         assert!(!text.contains("orphan"), "{text}");
         assert!(
             text.contains(
@@ -1097,7 +1115,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(!compile_context(&disabled, "2026-11-24", None).contains("<dynamic_tools>"));
+        assert!(
+            !compile_context_for_test(&disabled, "2026-11-24", None).contains("<dynamic_tools>")
+        );
 
         let empty = pb::RequestContext {
             mcp_meta_tool_options: Some(pb::McpMetaToolOptions {
@@ -1106,7 +1126,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(!compile_context(&empty, "2026-11-24", None).contains("<dynamic_tools>"));
+        assert!(!compile_context_for_test(&empty, "2026-11-24", None).contains("<dynamic_tools>"));
     }
 
     #[test]
@@ -1281,5 +1301,43 @@ mod tests {
         };
 
         assert!(meta_mcp_routes(&context).unwrap().is_empty());
+    }
+
+    #[test]
+    fn compile_context_lists_available_subagent_models() {
+        let context = pb::RequestContext::default();
+        let subagent_models = SubagentModelChoices::from_choices(vec![
+            SubagentModelChoice {
+                alias: "Qwen".into(),
+                model_hash: "qwen-hash".into(),
+            },
+            SubagentModelChoice {
+                alias: "DeepSeek".into(),
+                model_hash: "deepseek-hash".into(),
+            },
+        ]);
+
+        let text = compile_context(&context, "2026-11-24", None, &subagent_models);
+
+        assert!(text.contains("<available_subagent_models>"), "{text}");
+        assert!(text.contains("- Qwen"), "{text}");
+        assert!(text.contains("- DeepSeek"), "{text}");
+        assert!(
+            text.contains("Omit model to inherit the subagent-type default"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn compile_context_omits_available_subagent_models_when_empty() {
+        let context = pb::RequestContext::default();
+        let text = compile_context(
+            &context,
+            "2026-11-24",
+            None,
+            &SubagentModelChoices::default(),
+        );
+
+        assert!(!text.contains("<available_subagent_models>"), "{text}");
     }
 }

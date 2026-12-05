@@ -533,6 +533,7 @@ mod tests {
         let input_schema_json_key = analytics::djb2("mcp_input_schema_json");
         let goal_continuation_key = analytics::djb2("agent_goal_continuation");
         let goal_tools_key = analytics::djb2("enableGoalTools");
+        let subagent_interrupt_key = analytics::djb2("subagent_support_interrupt");
         let statsig = json!({
             "hash_used": "djb2",
             "user": { "userID": "auth0|user_official" },
@@ -582,6 +583,10 @@ mod tests {
             true
         );
         assert_eq!(statsig["feature_gates"][goal_tools_key]["value"], true);
+        assert_eq!(
+            statsig["feature_gates"][subagent_interrupt_key]["value"],
+            true
+        );
         assert_eq!(statsig["has_updates"], true);
     }
 
