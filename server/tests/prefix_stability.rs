@@ -198,7 +198,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "36755d62c3abb6fc63eb8258169f0107c2d3305d1982fef50e9f09d8c4cba76e",
+        "fafa380f56f7c14c7815632b3e98e4039ab12ef5d362daf50ae1f3767955470b",
     );
     assert_mode(
         &assets,
@@ -222,7 +222,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "e62e8d551bc0b1db24453a5bfeb1f220c26874b0bd57e2f8732b6b9432546da7",
+        "eadde4fba8672d409325d56d87efd8e6cbab1349c6fb345e91669e6c73ef93b1",
     );
     assert_mode(
         &assets,
@@ -248,7 +248,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "36755d62c3abb6fc63eb8258169f0107c2d3305d1982fef50e9f09d8c4cba76e",
+        "fafa380f56f7c14c7815632b3e98e4039ab12ef5d362daf50ae1f3767955470b",
     );
     assert_mode(
         &assets,
@@ -276,7 +276,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "ab048057898521f39e117fa9636dfcf19d2205f86031d9043357e9a3d3b69cd3",
+        "e28fd372e212dc98195ad908257a833006c4fda322d347ca72121f0f389743f2",
     );
     assert_mode(
         &assets,
@@ -313,7 +313,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
     );
     assert_eq!(
         schema_digest(&assets.mode(Mode::Agent).tools),
-        "8382f2b91516df770f56d3555d6e3ef1fcbabcd156e00864784ffb45a06b189e"
+        "5cbf56df5f6165834d9a8226242e4a2640e4066af44955409e93dd66a8436dc1"
     );
     let task = assets
         .mode(Mode::Agent)

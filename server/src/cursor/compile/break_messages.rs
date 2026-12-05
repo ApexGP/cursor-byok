@@ -9,6 +9,7 @@ use crate::{
         prompting::{Mode, PromptCompiler},
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
+        tools::subagent_models::SubagentModelChoices,
     },
     model::{CanonicalMessage, MessageContent, Origin, Role},
     store::BlobId,
@@ -234,6 +235,7 @@ pub(super) fn compile_request_context(
     request_context: &pb::RequestContext,
     history: &[CanonicalMessage],
     context_window_tokens: Option<u64>,
+    subagent_models: &SubagentModelChoices,
 ) -> Result<Option<CanonicalMessage>> {
     let time = Time::now(
         request_context
@@ -241,7 +243,12 @@ pub(super) fn compile_request_context(
             .as_ref()
             .map(|env| env.time_zone.as_str()),
     )?;
-    let text = context::compile_context(request_context, &time.today, context_window_tokens);
+    let text = context::compile_context(
+        request_context,
+        &time.today,
+        context_window_tokens,
+        subagent_models,
+    );
     if text.is_empty() {
         return Ok(None);
     }
