@@ -106,6 +106,17 @@ impl ExecContext {
         if self.task_disabled(call) {
             return Ok(call.clone());
         }
+        // Resuming an existing agent must keep that agent's prior model.
+        // Cursor's Task contract omits `model` when `resume` is set; injecting
+        // the parent or default model here would silently switch the child's
+        // model. `resume: "self"` forks a new agent, so it still needs a model.
+        let resume = arguments
+            .get("resume")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty());
+        if resume.is_some_and(|value| value != "self") {
+            return Ok(call.clone());
+        }
         let selection = self.subagent_override(&task_subagent_kind(call)).cloned();
         let model = match &selection {
             Some(SubagentModel::Model(model)) => model.model_id.clone(),
@@ -537,6 +548,54 @@ mod subagent_model_tests {
                 .expect("variant registered")
                 .context_window_tokens,
             Some(128_000)
+        );
+    }
+
+    #[test]
+    fn resuming_an_existing_agent_does_not_inject_the_default_model() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("model").is_none(),
+            "resume must keep the agent's prior model"
+        );
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "resume must not register a new model variant"
+        );
+    }
+
+    #[test]
+    fn resuming_an_existing_agent_keeps_an_explicit_model() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("qwen-model");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-model");
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "an explicit resume model is not a parent-selected variant"
+        );
+    }
+
+    #[test]
+    fn self_resume_still_injects_the_default_model() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("self");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(
+            prepared.arguments["model"], "parent-model",
+            "a self-fork is a new agent and still needs a model"
         );
     }
 }

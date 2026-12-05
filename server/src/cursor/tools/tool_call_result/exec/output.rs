@@ -407,7 +407,8 @@ fn read_mcp(value: &pb::ReadMcpResourceExecResult) -> Result<(String, bool)> {
 
 fn task(value: &pb::SubagentResult, call: &ToolCall) -> Result<(String, bool)> {
     use pb::subagent_result::Result as R;
-    match value.result.as_ref().ok_or_else(|| missing("subagent"))? {
+    let result = value.result.as_ref().ok_or_else(|| missing("subagent"))?;
+    let (mut content, is_error) = match result {
         R::Success(value) if creates_subagent(call) => {
             let name = call
                 .arguments
@@ -426,11 +427,26 @@ fn task(value: &pb::SubagentResult, call: &ToolCall) -> Result<(String, bool)> {
                 .map_or(identity.clone(), |message| {
                     format!("{identity}\n\n{message}")
                 });
-            Ok((content, false))
+            (content, false)
         }
-        R::Success(value) => Ok((value.final_message.clone().unwrap_or_default(), false)),
-        R::Error(value) => Ok((value.error.clone(), true)),
+        R::Success(value) => (value.final_message.clone().unwrap_or_default(), false),
+        R::Error(value) => (value.error.clone(), true),
+    };
+    if !is_error {
+        if let R::Success(value) = result {
+            if let Some(path) = value
+                .transcript_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+            {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&format!("Subagent transcript: {path}"));
+            }
+        }
     }
+    Ok((content, is_error))
 }
 
 fn creates_subagent(call: &ToolCall) -> bool {
@@ -523,5 +539,52 @@ mod tests {
             content.contains("Not checked: b.ts"),
             "unchecked paths must be reported, got: {content}"
         );
+    }
+
+    fn task_call(arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            index: 0,
+            call_id: "task".into(),
+            model_call_id: "model:0".into(),
+            name: "Task".into(),
+            arguments_text: String::new(),
+            arguments,
+            argument_error: None,
+        }
+    }
+
+    fn task_result(transcript_path: Option<&str>) -> pb::exec_client_message::Message {
+        pb::exec_client_message::Message::SubagentResult(pb::SubagentResult {
+            result: Some(pb::subagent_result::Result::Success(pb::SubagentSuccess {
+                agent_id: "agent-1".into(),
+                final_message: Some("done".into()),
+                transcript_path: transcript_path.map(str::to_string),
+                ..Default::default()
+            })),
+        })
+    }
+
+    #[test]
+    fn task_result_includes_the_transcript_path() {
+        let call = task_call(json!({ "prompt": "do work", "description": "work" }));
+        let (content, is_error) = output(&task_result(Some("/tmp/child.jsonl")), &call).unwrap();
+
+        assert!(!is_error);
+        assert!(content.contains("Subagent ID: agent-1"));
+        assert!(content.contains("done"));
+        assert!(content.contains("Subagent transcript: /tmp/child.jsonl"));
+    }
+
+    #[test]
+    fn resumed_task_result_includes_the_transcript_path() {
+        let call = task_call(json!({
+            "prompt": "follow up",
+            "description": "work",
+            "resume": "agent-1",
+        }));
+        let (content, is_error) = output(&task_result(Some("/tmp/child.jsonl")), &call).unwrap();
+
+        assert!(!is_error);
+        assert_eq!(content, "done\n\nSubagent transcript: /tmp/child.jsonl");
     }
 }
