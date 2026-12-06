@@ -112,6 +112,8 @@ async fn build_report_inner(
         state_db,
     )
     .await;
+    let mut context = event.context.clone();
+    hydrate_run_context(&mut context, &database.cursor_byok.llm_calls);
     let timeline = timeline_for_event(&event);
 
     Ok(DiagnosticReport {
@@ -123,12 +125,51 @@ async fn build_report_inner(
         captured_at: event.captured_at,
         app,
         error: event_error_value(&event),
-        context: event.context,
+        context,
         timeline,
         logs,
         database,
         redaction: redaction_value(),
     })
+}
+
+/// Backfills missing run context metadata (`modelHash`, `providerType`,
+/// `httpStatus`) from the failed (or latest) LLM call recorded for the run.
+fn hydrate_run_context(context: &mut DiagnosticContext, llm_calls: &[Value]) {
+    let candidate = llm_calls
+        .iter()
+        .rev()
+        .find(|call| {
+            call.get("status").and_then(Value::as_str) == Some("error")
+                || call
+                    .get("httpStatus")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|status| status >= 400)
+        })
+        .or_else(|| llm_calls.last());
+    let Some(call) = candidate else {
+        return;
+    };
+    if context.model_hash.is_none() {
+        context.model_hash = call
+            .get("modelHash")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+    }
+    if context.provider_type.is_none() {
+        context.provider_type = call
+            .get("providerType")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+    }
+    if context.http_status.is_none() {
+        context.http_status = call
+            .get("httpStatus")
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok());
+    }
 }
 
 /// Builds the initial timeline from the captured event, capped newest-first.
@@ -843,5 +884,30 @@ mod tests {
         assert_eq!(value["errorCode"], "CB-RUN-001");
         assert!(value["context"].get("conversationIdHash").is_some());
         assert!(value["context"].get("conversationId").is_none());
+    }
+
+    #[test]
+    fn hydrate_run_context_backfills_missing_fields_from_failed_llm_call() {
+        let mut context = DiagnosticContext::new("run", "run");
+        let llm_calls = vec![
+            json!({
+                "modelHash": "hash-ok",
+                "providerType": "openai-responses",
+                "httpStatus": 200,
+                "status": "completed",
+            }),
+            json!({
+                "modelHash": "hash-err",
+                "providerType": "openai-responses",
+                "httpStatus": 500,
+                "status": "error",
+            }),
+        ];
+
+        hydrate_run_context(&mut context, &llm_calls);
+
+        assert_eq!(context.model_hash.as_deref(), Some("hash-err"));
+        assert_eq!(context.provider_type.as_deref(), Some("openai-responses"));
+        assert_eq!(context.http_status, Some(500));
     }
 }

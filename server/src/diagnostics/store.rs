@@ -20,7 +20,9 @@ use tokio::sync::oneshot;
 
 use crate::{
     diagnostics::{
-        code::{is_ignorable_renderer_error, Severity},
+        code::{
+            is_ignorable_provider_error, is_ignorable_renderer_error, DiagnosticCode, Severity,
+        },
         event::{DiagnosticContext, DiagnosticEvent},
         redact::Redactor,
     },
@@ -250,7 +252,7 @@ impl DiagnosticsHub {
     fn record_at(&self, mut event: DiagnosticEvent, now: DateTime<Utc>) {
         event.captured_at = now;
         let event = redact_event(&Redactor::new(), event);
-        if event.code.is_ui() && is_ignorable_renderer_error(&event.summary) {
+        if is_ignorable_event(&event) {
             return;
         }
         // Enqueue while the state lock is still held. The writer never takes
@@ -273,9 +275,9 @@ impl DiagnosticsHub {
 
         let mut reports = Vec::with_capacity(state.reports.len());
         for report in state.reports.values() {
-            // Reports persisted before the renderer filter shipped must not
+            // Reports persisted before noise filters shipped must not
             // resurface in the UI after an upgrade.
-            if report.event.code.is_ui() && is_ignorable_renderer_error(&report.event.summary) {
+            if is_ignorable_event(&report.event) {
                 continue;
             }
             let hidden = state
@@ -554,6 +556,17 @@ fn later(left: DateTime<Utc>, right: DateTime<Utc>) -> DateTime<Utc> {
     } else {
         right
     }
+}
+
+fn is_ignorable_event(event: &DiagnosticEvent) -> bool {
+    if event.code.is_ui() && is_ignorable_renderer_error(&event.summary) {
+        return true;
+    }
+    if event.code == DiagnosticCode::ProviderRetry {
+        let detail = event.error_message.as_deref().unwrap_or(&event.summary);
+        return is_ignorable_provider_error(event.context.http_status, detail);
+    }
+    false
 }
 
 fn severity_rank(severity: Severity) -> u8 {
@@ -1138,5 +1151,75 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "unexpected mode for {file}");
         }
+    }
+
+    #[tokio::test]
+    async fn ignorable_upstream_provider_errors_are_dropped_while_actionable_ones_remain() {
+        let temp = tempfile::tempdir().unwrap();
+        let hub = DiagnosticsHub::new(test_config(&temp), test_store().await)
+            .await
+            .unwrap();
+        let now = at("2026-12-06T12:00:00Z");
+
+        for message in [
+            "OpenAI Responses 401 Unauthorized: invalid api key",
+            "OpenAI Responses 402 Payment Required: insufficient balance",
+            "OpenAI Responses 403 Forbidden: AWS Quick OIDC denied",
+            "Anthropic 429 Too Many Requests: rate limit",
+        ] {
+            let event = DiagnosticEvent::new(
+                DiagnosticCode::ProviderRetry,
+                format!("Agent run failed: {message}"),
+            )
+            .with_error("provider", message);
+            hub.record_at(event, now);
+        }
+        assert!(hub.reports_at(now).await.is_empty());
+
+        let actionable = DiagnosticEvent::new(
+            DiagnosticCode::ProviderRetry,
+            "Agent run failed: OpenAI Responses 400 Bad Request: invalid schema",
+        )
+        .with_error(
+            "provider",
+            "OpenAI Responses 400 Bad Request: invalid schema",
+        );
+        hub.record_at(actionable, now);
+
+        let reports = hub.reports_at(now).await;
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].summary.contains("400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn persisted_upstream_403_reports_are_hidden_after_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(&temp);
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let stale = DiagnosticEvent::new(
+            DiagnosticCode::ProviderRetry,
+            "Agent run failed: OpenAI Responses 403 Forbidden: upstream denied",
+        )
+        .with_error(
+            "provider",
+            "OpenAI Responses 403 Forbidden: upstream denied",
+        );
+        let now = Utc::now();
+        let persisted = PersistedEvent {
+            event: stale,
+            occurrences: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        std::fs::write(
+            config.data_dir.join(EVENTS_FILE),
+            format!("{}\n", serde_json::to_string(&persisted).unwrap()),
+        )
+        .unwrap();
+
+        let hub = DiagnosticsHub::new(config, test_store().await)
+            .await
+            .unwrap();
+        assert!(hub.reports().await.is_empty());
     }
 }

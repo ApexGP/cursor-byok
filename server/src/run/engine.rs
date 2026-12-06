@@ -54,6 +54,7 @@ impl RunEngine {
                     &prepared.run_id.to_string(),
                     &prepared.conversation_id.to_string(),
                     prepared.cursor_request_id.as_deref(),
+                    Some(prepared.model.model_id.as_str()),
                     &outcome,
                 );
                 client.phase.finish();
@@ -94,6 +95,7 @@ impl RunEngine {
             &prepared.run_id.to_string(),
             &prepared.conversation_id.to_string(),
             prepared.cursor_request_id.as_deref(),
+            Some(prepared.model.model_id.as_str()),
             &outcome,
         );
         client.phase.finish();

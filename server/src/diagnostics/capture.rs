@@ -1,7 +1,10 @@
 //! Builds diagnostic events at terminal failure boundaries.
 
 use crate::{
-    diagnostics::{record, DiagnosticCode, DiagnosticContext, DiagnosticEvent},
+    diagnostics::{
+        is_ignorable_provider_error, parse_provider_error_details, record, DiagnosticCode,
+        DiagnosticContext, DiagnosticEvent,
+    },
     run::{RunFailure, RunOutcome},
     Error,
 };
@@ -20,6 +23,7 @@ pub fn build_run_failure_event(
     run_id: &str,
     conversation_id: &str,
     request_id: Option<&str>,
+    model_hash: Option<&str>,
     failure: &RunFailure,
 ) -> DiagnosticEvent {
     let message = failure_message(failure);
@@ -28,6 +32,15 @@ pub fn build_run_failure_event(
     context.run_id = Some(run_id.to_owned());
     context.conversation_id = Some(conversation_id.to_owned());
     context.request_id = request_id.map(str::to_owned);
+    context.model_hash = model_hash
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if matches!(failure, RunFailure::Provider(_)) {
+        let (provider_type, http_status) = parse_provider_error_details(&message);
+        context.provider_type = provider_type.map(str::to_owned);
+        context.http_status = http_status;
+    }
     DiagnosticEvent::new(code, summary("Agent run failed", &message))
         .with_error(failure.category(), message)
         .with_context(context)
@@ -65,15 +78,21 @@ pub fn capture_run_outcome(
     run_id: &str,
     conversation_id: &str,
     request_id: Option<&str>,
+    model_hash: Option<&str>,
     outcome: &RunOutcome,
 ) {
     if let RunOutcome::Failed(failure) = outcome {
-        record(build_run_failure_event(
-            run_id,
-            conversation_id,
-            request_id,
-            failure,
-        ));
+        let event =
+            build_run_failure_event(run_id, conversation_id, request_id, model_hash, failure);
+        if event.code == DiagnosticCode::ProviderRetry
+            && is_ignorable_provider_error(
+                event.context.http_status,
+                event.error_message.as_deref().unwrap_or(&event.summary),
+            )
+        {
+            return;
+        }
+        record(event);
     }
 }
 
@@ -139,7 +158,8 @@ mod tests {
             "run-1",
             "conversation-1",
             Some("request-1"),
-            &RunFailure::Provider("upstream failed".into()),
+            Some("model-hash-1"),
+            &RunFailure::Provider("OpenAI Responses 500 Internal Server Error: boom".into()),
         );
         assert_eq!(event.code.as_str(), "CB-PROVIDER-001");
         assert_eq!(event.context.run_id.as_deref(), Some("run-1"));
@@ -148,6 +168,12 @@ mod tests {
             Some("conversation-1")
         );
         assert_eq!(event.context.request_id.as_deref(), Some("request-1"));
+        assert_eq!(event.context.model_hash.as_deref(), Some("model-hash-1"));
+        assert_eq!(
+            event.context.provider_type.as_deref(),
+            Some("openai-responses")
+        );
+        assert_eq!(event.context.http_status, Some(500));
         assert_eq!(event.error_kind.as_deref(), Some("provider"));
     }
 

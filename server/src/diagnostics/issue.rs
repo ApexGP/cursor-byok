@@ -88,12 +88,20 @@ pub fn render_issue(
 /// The full evidence remains in the uploaded bundle.
 fn render_compact_body(report: &DiagnosticReport, bundle: Option<&BundleLink>) -> Result<String> {
     let summary = clip_sentence(first_line(&report.summary), 120);
+    let environment = render_compact_environment(report);
     let bundle_slot = render_compact_bundle_slot(bundle);
     let redaction = "已脱敏并省略敏感内容。";
-    let overhead = render_template(&summary, "", "", &bundle_slot, redaction, "").len();
+    let overhead = render_template(&summary, &environment, "", &bundle_slot, redaction, "").len();
     let budget = ISSUE_BODY_LIMIT.saturating_sub(overhead).max(2);
     let diagnostic_json = crate::diagnostics::report::issue_json(report, bundle, budget)?;
-    let body = render_template(&summary, "", "", &bundle_slot, redaction, &diagnostic_json);
+    let body = render_template(
+        &summary,
+        &environment,
+        "",
+        &bundle_slot,
+        redaction,
+        &diagnostic_json,
+    );
     if body.len() <= ISSUE_BODY_LIMIT {
         return Ok(body);
     }
@@ -184,6 +192,18 @@ fn render_environment(report: &DiagnosticReport) -> String {
         ),
         clip_bytes(&report.context.area, 60),
     )
+}
+
+fn render_compact_environment(report: &DiagnosticReport) -> String {
+    let mut parts = vec![
+        format!("cursor-byok {}", clip_bytes(&report.app.app_version, 40)),
+        clip_bytes(&format!("{} {}", report.app.platform, report.app.arch), 80),
+        clip_bytes(&report.context.area, 60),
+    ];
+    if let Some(cursor) = report.app.cursor_version.as_deref() {
+        parts.insert(1, format!("Cursor {}", clip_bytes(cursor, 40)));
+    }
+    parts.join(" · ")
 }
 
 fn render_what_happened(report: &DiagnosticReport) -> String {
@@ -300,34 +320,25 @@ fn render_template(
     redaction: &str,
     diagnostic_json: &str,
 ) -> String {
-    format!(
-        "<!-- cursor-byok-diagnostic:v1 -->
-## 概要
-{summary}
-
-## 环境
-{environment}
-
-## 发生了什么
-{what_happened}
-
-## 复现步骤
-未提供。自动报告仅包含脱敏后的运行证据，不包含用户输入或消息正文。
-
-## 诊断数据
-<!-- CURSOR_BYOK_DIAGNOSTIC_START -->
-```json
-{diagnostic_json}
-```
-<!-- CURSOR_BYOK_DIAGNOSTIC_END -->
-
-## 诊断包
-{bundle}
-
-## 脱敏与缺失说明
-{redaction}
-"
-    )
+    let mut sections = vec![format!(
+        "<!-- cursor-byok-diagnostic:v1 -->\n## 概要\n{summary}"
+    )];
+    if !environment.trim().is_empty() {
+        sections.push(format!("## 环境\n{environment}"));
+    }
+    if !what_happened.trim().is_empty() {
+        sections.push(format!("## 发生了什么\n{what_happened}"));
+    }
+    sections.push(
+        "## 复现步骤\n未提供。自动报告仅包含脱敏后的运行证据，不包含用户输入或消息正文。"
+            .to_string(),
+    );
+    sections.push(format!(
+        "## 诊断数据\n<!-- CURSOR_BYOK_DIAGNOSTIC_START -->\n```json\n{diagnostic_json}\n```\n<!-- CURSOR_BYOK_DIAGNOSTIC_END -->"
+    ));
+    sections.push(format!("## 诊断包\n{bundle}"));
+    sections.push(format!("## 脱敏与缺失说明\n{redaction}"));
+    format!("{}\n", sections.join("\n\n"))
 }
 
 fn first_line(text: &str) -> &str {
@@ -608,6 +619,14 @@ mod tests {
             "诊断包：[下载诊断包](<https://diag.example/r/r-20261111-0123456789abcdef>)"
         ));
         assert!(body.contains("CURSOR_BYOK_DIAGNOSTIC_START"));
+        assert!(
+            body.contains("## 环境\ncursor-byok "),
+            "compact body should keep a one-line environment summary: {body}"
+        );
+        assert!(
+            !body.contains("## 发生了什么\n\n"),
+            "compact body must not leave an empty heading: {body}"
+        );
     }
 
     #[test]
