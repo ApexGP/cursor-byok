@@ -408,35 +408,33 @@ fn read_mcp(value: &pb::ReadMcpResourceExecResult) -> Result<(String, bool)> {
 fn task(value: &pb::SubagentResult, call: &ToolCall) -> Result<(String, bool)> {
     use pb::subagent_result::Result as R;
     let result = value.result.as_ref().ok_or_else(|| missing("subagent"))?;
-    let (mut content, is_error) = match result {
-        R::Success(value) if creates_subagent(call) => {
-            let name = call
-                .arguments
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| Error::Protocol("Task call is missing description".into()))?;
-            if value.agent_id.is_empty() {
-                return Err(Error::Protocol("Task result is missing agent_id".into()));
-            }
-            let identity = format!("Subagent name: {name}\nSubagent ID: {}", value.agent_id);
-            let content = value
-                .final_message
-                .as_deref()
-                .filter(|message| !message.is_empty())
-                .map_or(identity.clone(), |message| {
-                    format!("{identity}\n\n{message}")
-                });
-            (content, false)
-        }
-        R::Success(value) => (value.final_message.clone().unwrap_or_default(), false),
-        R::Error(value) => (value.error.clone(), true),
-    };
-    if !is_error {
-        if let R::Success(value) = result {
+    match result {
+        R::Success(value) => {
+            let mut content = if creates_subagent(call) {
+                let name = call
+                    .arguments
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| Error::Protocol("Task call is missing description".into()))?;
+                if value.agent_id.is_empty() {
+                    return Err(Error::Protocol("Task result is missing agent_id".into()));
+                }
+                let identity = format!("Subagent name: {name}\nSubagent ID: {}", value.agent_id);
+                value
+                    .final_message
+                    .as_deref()
+                    .filter(|message| !message.is_empty())
+                    .map_or(identity.clone(), |message| {
+                        format!("{identity}\n\n{message}")
+                    })
+            } else {
+                value.final_message.clone().unwrap_or_default()
+            };
             if let Some(path) = value
                 .transcript_path
                 .as_deref()
+                .map(str::trim)
                 .filter(|path| !path.is_empty())
             {
                 if !content.is_empty() {
@@ -444,18 +442,19 @@ fn task(value: &pb::SubagentResult, call: &ToolCall) -> Result<(String, bool)> {
                 }
                 content.push_str(&format!("Subagent transcript: {path}"));
             }
+            Ok((content, false))
         }
+        R::Error(value) => Ok((value.error.clone(), true)),
     }
-    Ok((content, is_error))
 }
 
 fn creates_subagent(call: &ToolCall) -> bool {
-    matches!(
-        call.arguments
-            .get("resume")
-            .and_then(serde_json::Value::as_str),
-        None | Some("self")
-    )
+    call.arguments
+        .get("resume")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none_or(|value| value.eq_ignore_ascii_case("self"))
 }
 
 fn missing(name: &str) -> Error {
@@ -586,5 +585,57 @@ mod tests {
 
         assert!(!is_error);
         assert_eq!(content, "done\n\nSubagent transcript: /tmp/child.jsonl");
+    }
+
+    #[test]
+    fn blank_resume_still_reports_the_subagent_identity() {
+        for resume in [json!(""), json!("   "), serde_json::Value::Null] {
+            let call = task_call(json!({
+                "prompt": "do work",
+                "description": "work",
+                "resume": resume,
+            }));
+
+            let (content, is_error) =
+                output(&task_result(Some("/tmp/child.jsonl")), &call).unwrap();
+
+            assert!(!is_error);
+            assert!(
+                content.contains("Subagent name: work"),
+                "blank resume {resume:?} must be a new task: {content}"
+            );
+            assert!(
+                content.contains("Subagent ID: agent-1"),
+                "blank resume {resume:?} must report the agent id: {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_resume_reports_the_subagent_identity_case_insensitively() {
+        let call = task_call(json!({
+            "prompt": "fork",
+            "description": "work",
+            "resume": " SELF ",
+        }));
+
+        let (content, is_error) = output(&task_result(None), &call).unwrap();
+
+        assert!(!is_error);
+        assert!(content.contains("Subagent name: work"), "{content}");
+        assert!(content.contains("Subagent ID: agent-1"), "{content}");
+    }
+
+    #[test]
+    fn whitespace_transcript_path_is_ignored() {
+        let call = task_call(json!({ "prompt": "do work", "description": "work" }));
+
+        let (content, is_error) = output(&task_result(Some("   ")), &call).unwrap();
+
+        assert!(!is_error);
+        assert!(
+            !content.contains("Subagent transcript:"),
+            "blank transcript paths must not be appended: {content:?}"
+        );
     }
 }

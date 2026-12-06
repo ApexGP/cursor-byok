@@ -130,17 +130,38 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
             tool_call_id: call.call_id.clone(),
         }),
         "task" => {
-            let resume = optional_string("resume");
+            let resume = optional_string("resume")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    if value.eq_ignore_ascii_case("self") {
+                        "self".to_string()
+                    } else {
+                        value
+                    }
+                });
+            let resuming_existing = resume
+                .as_deref()
+                .is_some_and(|value| !value.eq_ignore_ascii_case("self"));
+            let model_id = if resuming_existing {
+                // Cursor's Task contract omits `model` on resume; a literal
+                // `inherit` or whitespace is also a model-less resume.
+                optional_string("model")
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("inherit"))
+                    .unwrap_or_default()
+            } else {
+                let model = string("model")?;
+                let model = model.trim();
+                if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
+                    return Err(Error::Protocol(format!("{} is missing model", call.name)));
+                }
+                model.to_string()
+            };
             Message::SubagentArgs(pb::SubagentArgs {
                 tool_call_id: call.call_id.clone(),
                 subagent_type: optional_string("subagent_type").unwrap_or_default(),
-                // Cursor's Task contract omits `model` on resume; the agent
-                // keeps its prior model. New tasks still require one.
-                model_id: if resume.is_some() {
-                    optional_string("model").unwrap_or_default()
-                } else {
-                    string("model")?
-                },
+                model_id,
                 prompt: string("prompt")?,
                 readonly: false,
                 resume_agent_id: resume,
@@ -585,6 +606,122 @@ mod tests {
             arguments_text: String::new(),
             arguments,
             argument_error: None,
+        }
+    }
+
+    fn subagent_args(message: pb::AgentServerMessage) -> pb::SubagentArgs {
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
+        else {
+            panic!("expected an ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::SubagentArgs(args)) = exec.message else {
+            panic!("expected SubagentArgs");
+        };
+        args
+    }
+
+    #[test]
+    fn task_resume_with_inherit_or_blank_model_omits_the_model_id() {
+        for model in [
+            serde_json::json!("inherit"),
+            serde_json::json!("  inherit  "),
+            serde_json::json!("   "),
+            serde_json::Value::Null,
+        ] {
+            let call = task_call(json!({
+                "prompt": "follow up",
+                "description": "work",
+                "resume": "agent-1",
+                "model": model,
+            }));
+
+            let args = subagent_args(request(1, &call, &ExecContext::default()).unwrap());
+
+            assert!(
+                args.model_id.is_empty(),
+                "model {model:?} must not be forwarded on resume: {args:?}"
+            );
+            assert_eq!(args.resume_agent_id.as_deref(), Some("agent-1"));
+        }
+    }
+
+    #[test]
+    fn task_resume_trims_the_agent_id() {
+        let call = task_call(json!({
+            "prompt": "follow up",
+            "description": "work",
+            "resume": "  agent-1  ",
+        }));
+
+        let args = subagent_args(request(1, &call, &ExecContext::default()).unwrap());
+
+        assert_eq!(args.resume_agent_id.as_deref(), Some("agent-1"));
+        assert!(args.model_id.is_empty());
+    }
+
+    #[test]
+    fn task_self_resume_requires_a_model() {
+        let call = task_call(json!({
+            "prompt": "fork",
+            "description": "work",
+            "resume": "self",
+        }));
+
+        let error = request(1, &call, &ExecContext::default()).unwrap_err();
+
+        assert!(error.to_string().contains("model"), "{error}");
+    }
+
+    #[test]
+    fn task_self_resume_is_normalized_and_accepts_a_model() {
+        let call = task_call(json!({
+            "prompt": "fork",
+            "description": "work",
+            "resume": " SELF ",
+            "model": " qwen-hash ",
+        }));
+
+        let args = subagent_args(request(1, &call, &ExecContext::default()).unwrap());
+
+        assert_eq!(args.resume_agent_id.as_deref(), Some("self"));
+        assert_eq!(args.model_id, "qwen-hash");
+    }
+
+    #[test]
+    fn task_blank_resume_is_treated_as_a_new_task() {
+        let call = task_call(json!({
+            "prompt": "do work",
+            "description": "work",
+            "resume": "   ",
+            "model": " qwen-hash ",
+        }));
+
+        let args = subagent_args(request(1, &call, &ExecContext::default()).unwrap());
+
+        assert_eq!(args.resume_agent_id, None);
+        assert_eq!(args.model_id, "qwen-hash");
+    }
+
+    #[test]
+    fn task_new_with_a_blank_or_inherit_model_is_rejected() {
+        for model in [
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!("inherit"),
+            serde_json::json!("  inherit  "),
+        ] {
+            let call = task_call(json!({
+                "prompt": "do work",
+                "description": "work",
+                "model": model,
+            }));
+
+            let error = request(1, &call, &ExecContext::default()).unwrap_err();
+
+            assert!(
+                error.to_string().contains("model"),
+                "model {model:?} must be rejected: {error}"
+            );
         }
     }
 

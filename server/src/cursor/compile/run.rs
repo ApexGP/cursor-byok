@@ -164,11 +164,12 @@ pub(crate) async fn prepare(
         && subagent_model_overrides.iter().all(|(_, selection)| {
             matches!(selection, crate::model::SubagentModelOverride::Disabled)
         });
-    let subagent_model_choices = if request.subagent_type_name.is_none() && !subagents_disabled {
-        SubagentModelChoices::from_models(&store.models().await?)
-    } else {
-        SubagentModelChoices::default()
-    };
+    let subagent_model_choices =
+        if !compacting && request.subagent_type_name.is_none() && !subagents_disabled {
+            SubagentModelChoices::from_models(&store.models().await?)
+        } else {
+            SubagentModelChoices::default()
+        };
     let mut checkpoint_prompt = compiler.prompt_spec(
         checkpoint_mode,
         &model,

@@ -142,33 +142,40 @@ impl ExecContext {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         let mut prepared = call.clone();
-        if let Some(value) = resume {
-            let normalized = if value.eq_ignore_ascii_case("self") {
-                "self"
-            } else {
-                value
-            };
-            prepared
-                .arguments
-                .as_object_mut()
-                .expect("Task arguments were validated")
-                .insert(
-                    "resume".into(),
-                    serde_json::Value::String(normalized.into()),
-                );
+        let prepared_arguments = prepared
+            .arguments
+            .as_object_mut()
+            .expect("Task arguments were validated");
+        match resume {
+            Some(value) => {
+                let normalized = if value.eq_ignore_ascii_case("self") {
+                    "self".to_string()
+                } else {
+                    value.to_string()
+                };
+                prepared_arguments.insert("resume".into(), serde_json::Value::String(normalized));
+            }
+            None => {
+                // Cursor can send an empty or whitespace `resume` for a new
+                // task; forwarding it would make the codec emit
+                // `resume_agent_id: Some("")` and the Task result would lose
+                // its Subagent identity.
+                prepared_arguments.remove("resume");
+            }
         }
+        // Resuming an existing agent must keep that agent's prior model.
+        // Cursor omits `model` on resume; a literal `inherit` or whitespace is
+        // just a model-less resume, not a model name to forward.
         if resume.is_some_and(|value| !value.eq_ignore_ascii_case("self")) {
-            let Some(value) = explicit_model else {
-                return Ok(prepared);
-            };
-            let resolved = self.subagent_model_choices.resolve(value).ok_or_else(|| {
-                Error::Protocol(self.subagent_model_choices.invalid_model_message(value))
-            })?;
-            prepared
-                .arguments
-                .as_object_mut()
-                .expect("Task arguments were validated")
-                .insert("model".into(), serde_json::Value::String(resolved.into()));
+            if let Some(value) = explicit_model {
+                let resolved = self.subagent_model_choices.resolve(value).ok_or_else(|| {
+                    Error::Protocol(self.subagent_model_choices.invalid_model_message(value))
+                })?;
+                prepared_arguments
+                    .insert("model".into(), serde_json::Value::String(resolved.into()));
+            } else {
+                prepared_arguments.remove("model");
+            }
             return Ok(prepared);
         }
         // An explicit Task model is a per-call choice by the user and overrides
@@ -177,11 +184,7 @@ impl ExecContext {
             let resolved = self.subagent_model_choices.resolve(value).ok_or_else(|| {
                 Error::Protocol(self.subagent_model_choices.invalid_model_message(value))
             })?;
-            prepared
-                .arguments
-                .as_object_mut()
-                .expect("Task arguments were validated")
-                .insert("model".into(), serde_json::Value::String(resolved.into()));
+            prepared_arguments.insert("model".into(), serde_json::Value::String(resolved.into()));
             return Ok(prepared);
         }
         let selection = self.subagent_override(&task_subagent_kind(call)).cloned();
@@ -195,11 +198,7 @@ impl ExecContext {
                 "Task subagent type {subagent_type} has no model"
             )));
         }
-        prepared
-            .arguments
-            .as_object_mut()
-            .expect("Task arguments were validated")
-            .insert("model".into(), serde_json::Value::String(model));
+        prepared_arguments.insert("model".into(), serde_json::Value::String(model));
         if let Some(SubagentModel::Model(selection)) = selection {
             // The client only receives the model string; keep the selected
             // context/effort/fast variant for the child run keyed by this Task
@@ -630,6 +629,105 @@ mod subagent_model_tests {
             context.subagent_models.get("call-1").is_none(),
             "resume must not register a new model variant"
         );
+    }
+
+    #[test]
+    fn resume_with_inherit_model_removes_the_model_argument() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("inherit");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("model").is_none(),
+            "`inherit` on resume must not be forwarded as a model id: {prepared:?}"
+        );
+        assert_eq!(prepared.arguments["resume"], "agent-1");
+    }
+
+    #[test]
+    fn resume_with_whitespace_or_null_model_removes_the_model_argument() {
+        let context = context_with_choices(Vec::new());
+
+        for model in [serde_json::json!("   "), serde_json::Value::Null] {
+            let mut call = task_call("explore");
+            call.arguments["resume"] = serde_json::json!("agent-1");
+            call.arguments["model"] = model.clone();
+
+            let prepared = context.prepare_call(&call).expect("prepare Task");
+
+            assert!(
+                prepared.arguments.get("model").is_none(),
+                "model {model:?} must be removed on resume: {prepared:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_with_inherit_model_ignores_the_subagent_type_override() {
+        let context = context(vec![(
+            SubagentKind::Named("explore".into()),
+            SubagentModel::Model(model(
+                "override-model",
+                200_000,
+                "high",
+                ModelLatency::Standard,
+            )),
+        )]);
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("inherit");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("model").is_none(),
+            "a model-less resume must not fall back to the subagent-type override"
+        );
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "a model-less resume must not register a variant"
+        );
+    }
+
+    #[test]
+    fn blank_resume_is_removed_and_a_model_is_injected() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("   ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("resume").is_none(),
+            "an empty resume must not be forwarded: {prepared:?}"
+        );
+        assert_eq!(prepared.arguments["model"], "parent-model");
+    }
+
+    #[test]
+    fn resume_trims_the_agent_id() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("  agent-1  ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["resume"], "agent-1");
+        assert!(prepared.arguments.get("model").is_none());
+    }
+
+    #[test]
+    fn new_task_with_a_blank_model_uses_the_default() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!("   ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "parent-model");
     }
 
     #[test]
