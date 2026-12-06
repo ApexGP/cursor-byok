@@ -16,7 +16,10 @@ use crate::{
     Error, Result,
 };
 
-use super::{edit::EditWrite, subagent_models::SubagentModelRegistry};
+use super::{
+    edit::EditWrite,
+    subagent_models::{SubagentModelChoices, SubagentModelRegistry},
+};
 
 #[derive(Clone, Default)]
 pub struct CursorToolRuntime {
@@ -50,6 +53,7 @@ pub struct ExecContext {
     pub default_subagent_model: String,
     pub subagent_overrides: Vec<(SubagentKind, SubagentModel)>,
     pub subagent_models: SubagentModelRegistry,
+    pub subagent_model_choices: SubagentModelChoices,
     pub allow_subagents: bool,
     pub subagents_disabled: bool,
     pub terminals_folder: String,
@@ -106,28 +110,95 @@ impl ExecContext {
         if self.task_disabled(call) {
             return Ok(call.clone());
         }
+        // Resuming an existing agent must keep that agent's prior model.
+        // Cursor's Task contract omits `model` when `resume` is set; injecting
+        // the parent or default model here would silently switch the child's
+        // model. `resume: "self"` forks a new agent, so it still needs a model.
+        if let Some(value) = arguments.get("subagent_type") {
+            if !value.is_null() && !value.is_string() {
+                return Err(Error::Protocol(
+                    "Task subagent_type must be a string".into(),
+                ));
+            }
+        }
+        if let Some(value) = arguments.get("model") {
+            if !value.is_null() && !value.is_string() {
+                return Err(Error::Protocol("Task model must be a string".into()));
+            }
+        }
+        if let Some(value) = arguments.get("resume") {
+            if !value.is_null() && !value.is_string() {
+                return Err(Error::Protocol("Task resume must be a string".into()));
+            }
+        }
+        let explicit_model = arguments
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("inherit"));
+        let resume = arguments
+            .get("resume")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut prepared = call.clone();
+        let prepared_arguments = prepared
+            .arguments
+            .as_object_mut()
+            .expect("Task arguments were validated");
+        match resume {
+            Some(value) => {
+                let normalized = if value.eq_ignore_ascii_case("self") {
+                    "self".to_string()
+                } else {
+                    value.to_string()
+                };
+                prepared_arguments.insert("resume".into(), serde_json::Value::String(normalized));
+            }
+            None => {
+                // Cursor can send an empty or whitespace `resume` for a new
+                // task; forwarding it would make the codec emit
+                // `resume_agent_id: Some("")` and the Task result would lose
+                // its Subagent identity.
+                prepared_arguments.remove("resume");
+            }
+        }
+        // Resuming an existing agent must keep that agent's prior model.
+        // Cursor omits `model` on resume; a literal `inherit` or whitespace is
+        // just a model-less resume, not a model name to forward.
+        if resume.is_some_and(|value| !value.eq_ignore_ascii_case("self")) {
+            if let Some(value) = explicit_model {
+                let resolved = self.subagent_model_choices.resolve(value).ok_or_else(|| {
+                    Error::Protocol(self.subagent_model_choices.invalid_model_message(value))
+                })?;
+                prepared_arguments
+                    .insert("model".into(), serde_json::Value::String(resolved.into()));
+            } else {
+                prepared_arguments.remove("model");
+            }
+            return Ok(prepared);
+        }
+        // An explicit Task model is a per-call choice by the user and overrides
+        // the subagent_type default selected in Cursor's UI.
+        if let Some(value) = explicit_model {
+            let resolved = self.subagent_model_choices.resolve(value).ok_or_else(|| {
+                Error::Protocol(self.subagent_model_choices.invalid_model_message(value))
+            })?;
+            prepared_arguments.insert("model".into(), serde_json::Value::String(resolved.into()));
+            return Ok(prepared);
+        }
         let selection = self.subagent_override(&task_subagent_kind(call)).cloned();
         let model = match &selection {
             Some(SubagentModel::Model(model)) => model.model_id.clone(),
             Some(SubagentModel::Disabled) => unreachable!("disabled Task returned above"),
-            None => arguments
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .filter(|model| *model != "inherit")
-                .unwrap_or(&self.default_subagent_model)
-                .to_string(),
+            None => self.default_subagent_model.clone(),
         };
         if model.is_empty() {
             return Err(Error::Protocol(format!(
                 "Task subagent type {subagent_type} has no model"
             )));
         }
-        let mut prepared = call.clone();
-        prepared
-            .arguments
-            .as_object_mut()
-            .expect("Task arguments were validated")
-            .insert("model".into(), serde_json::Value::String(model));
+        prepared_arguments.insert("model".into(), serde_json::Value::String(model));
         if let Some(SubagentModel::Model(selection)) = selection {
             // The client only receives the model string; keep the selected
             // context/effort/fast variant for the child run keyed by this Task
@@ -406,6 +477,7 @@ mod subagent_model_tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::cursor::tools::subagent_models::SubagentModelChoice;
     use crate::model::{ModelLatency, SubagentKind};
 
     fn context(subagent_overrides: Vec<(SubagentKind, SubagentModel)>) -> ExecContext {
@@ -415,6 +487,7 @@ mod subagent_model_tests {
             default_subagent_model: "parent-model".into(),
             subagent_overrides,
             subagent_models: Default::default(),
+            subagent_model_choices: Default::default(),
             allow_subagents: true,
             subagents_disabled: false,
             terminals_folder: String::new(),
@@ -538,5 +611,345 @@ mod subagent_model_tests {
                 .context_window_tokens,
             Some(128_000)
         );
+    }
+
+    #[test]
+    fn resuming_an_existing_agent_does_not_inject_the_default_model() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("model").is_none(),
+            "resume must keep the agent's prior model"
+        );
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "resume must not register a new model variant"
+        );
+    }
+
+    #[test]
+    fn resume_with_inherit_model_removes_the_model_argument() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("inherit");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("model").is_none(),
+            "`inherit` on resume must not be forwarded as a model id: {prepared:?}"
+        );
+        assert_eq!(prepared.arguments["resume"], "agent-1");
+    }
+
+    #[test]
+    fn resume_with_whitespace_or_null_model_removes_the_model_argument() {
+        let context = context_with_choices(Vec::new());
+
+        for model in [serde_json::json!("   "), serde_json::Value::Null] {
+            let mut call = task_call("explore");
+            call.arguments["resume"] = serde_json::json!("agent-1");
+            call.arguments["model"] = model.clone();
+
+            let prepared = context.prepare_call(&call).expect("prepare Task");
+
+            assert!(
+                prepared.arguments.get("model").is_none(),
+                "model {model:?} must be removed on resume: {prepared:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_with_inherit_model_ignores_the_subagent_type_override() {
+        let context = context(vec![(
+            SubagentKind::Named("explore".into()),
+            SubagentModel::Model(model(
+                "override-model",
+                200_000,
+                "high",
+                ModelLatency::Standard,
+            )),
+        )]);
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("inherit");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("model").is_none(),
+            "a model-less resume must not fall back to the subagent-type override"
+        );
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "a model-less resume must not register a variant"
+        );
+    }
+
+    #[test]
+    fn blank_resume_is_removed_and_a_model_is_injected() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("   ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert!(
+            prepared.arguments.get("resume").is_none(),
+            "an empty resume must not be forwarded: {prepared:?}"
+        );
+        assert_eq!(prepared.arguments["model"], "parent-model");
+    }
+
+    #[test]
+    fn resume_trims_the_agent_id() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("  agent-1  ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["resume"], "agent-1");
+        assert!(prepared.arguments.get("model").is_none());
+    }
+
+    #[test]
+    fn new_task_with_a_blank_model_uses_the_default() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!("   ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "parent-model");
+    }
+
+    #[test]
+    fn resuming_an_existing_agent_keeps_an_explicit_model() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("Qwen");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-hash");
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "an explicit resume model is not a parent-selected variant"
+        );
+    }
+
+    #[test]
+    fn self_resume_still_injects_the_default_model() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("self");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(
+            prepared.arguments["model"], "parent-model",
+            "a self-fork is a new agent and still needs a model"
+        );
+    }
+
+    fn choices() -> SubagentModelChoices {
+        SubagentModelChoices::from_choices(vec![
+            SubagentModelChoice {
+                alias: "DeepSeek".into(),
+                model_hash: "deepseek-hash".into(),
+            },
+            SubagentModelChoice {
+                alias: "Qwen".into(),
+                model_hash: "qwen-hash".into(),
+            },
+        ])
+    }
+
+    fn context_with_choices(subagent_overrides: Vec<(SubagentKind, SubagentModel)>) -> ExecContext {
+        let mut context = context(subagent_overrides);
+        context.subagent_model_choices = choices();
+        context
+    }
+
+    #[test]
+    fn explicit_task_model_overrides_the_subagent_type_default() {
+        let context = context_with_choices(vec![(
+            SubagentKind::Named("explore".into()),
+            SubagentModel::Model(model(
+                "deepseek-hash",
+                200_000,
+                "high",
+                ModelLatency::Standard,
+            )),
+        )]);
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!("Qwen");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-hash");
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "an explicit model is not a subagent-type variant"
+        );
+    }
+
+    #[test]
+    fn unknown_explicit_task_model_lists_configured_models() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!("Unknown");
+
+        let error = context.prepare_call(&call).expect_err("invalid model");
+
+        let message = error.to_string();
+        assert!(message.contains("Qwen"), "{message}");
+        assert!(message.contains("DeepSeek"), "{message}");
+    }
+
+    #[test]
+    fn resume_resolves_an_explicit_model_alias() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("Qwen");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-hash");
+    }
+
+    #[test]
+    fn inherit_still_uses_the_subagent_type_default() {
+        let context = context_with_choices(vec![(
+            SubagentKind::Named("explore".into()),
+            SubagentModel::Model(model(
+                "deepseek-hash",
+                200_000,
+                "high",
+                ModelLatency::Standard,
+            )),
+        )]);
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!("inherit");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "deepseek-hash");
+    }
+
+    #[test]
+    fn rejects_non_string_task_model_and_resume() {
+        let context = context_with_choices(Vec::new());
+        let mut model_call = task_call("explore");
+        model_call.arguments["model"] = serde_json::json!(123);
+        let error = context
+            .prepare_call(&model_call)
+            .expect_err("non-string model");
+        assert!(error.to_string().contains("must be a string"), "{error}");
+
+        let mut resume_call = task_call("explore");
+        resume_call.arguments["resume"] = serde_json::json!(true);
+        let error = context
+            .prepare_call(&resume_call)
+            .expect_err("non-string resume");
+        assert!(error.to_string().contains("must be a string"), "{error}");
+
+        let mut type_call = task_call("explore");
+        type_call.arguments["subagent_type"] = serde_json::json!(1);
+        let error = context
+            .prepare_call(&type_call)
+            .expect_err("non-string subagent_type");
+        assert!(error.to_string().contains("must be a string"), "{error}");
+    }
+
+    #[test]
+    fn self_resume_is_case_insensitive_and_trimmed() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!(" SELF ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "parent-model");
+        assert_eq!(prepared.arguments["resume"], "self");
+    }
+
+    #[test]
+    fn explicit_model_accepts_a_hash_and_ignores_case_and_whitespace() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!(" QWEN-HASH ");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-hash");
+    }
+
+    #[test]
+    fn explicit_model_without_configured_choices_is_rejected() {
+        let context = context(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["model"] = serde_json::json!("Qwen");
+
+        let error = context.prepare_call(&call).expect_err("no choices");
+
+        assert!(
+            error
+                .to_string()
+                .contains("No configured subagent models are available"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn resume_keeps_interrupt_and_resolves_the_model() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("Qwen");
+        call.arguments["interrupt"] = serde_json::json!(true);
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-hash");
+        assert_eq!(prepared.arguments["interrupt"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn resume_with_an_unknown_model_lists_configured_models() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("agent-1");
+        call.arguments["model"] = serde_json::json!("Unknown");
+
+        let error = context
+            .prepare_call(&call)
+            .expect_err("unknown resume model");
+
+        let message = error.to_string();
+        assert!(message.contains("Qwen"), "{message}");
+        assert!(message.contains("DeepSeek"), "{message}");
+    }
+
+    #[test]
+    fn self_resume_resolves_an_explicit_model() {
+        let context = context_with_choices(Vec::new());
+        let mut call = task_call("explore");
+        call.arguments["resume"] = serde_json::json!("self");
+        call.arguments["model"] = serde_json::json!("Qwen");
+
+        let prepared = context.prepare_call(&call).expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "qwen-hash");
+        assert_eq!(prepared.arguments["resume"], "self");
     }
 }

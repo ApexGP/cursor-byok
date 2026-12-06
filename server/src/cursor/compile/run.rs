@@ -14,7 +14,7 @@ use crate::{
         services::context_sync::RequestContextSynchronizer,
         tools::{
             runtime::{ExecContext, SubagentModel},
-            subagent_models::SubagentModelRegistry,
+            subagent_models::{SubagentModelChoices, SubagentModelRegistry},
         },
     },
     model::{
@@ -164,6 +164,12 @@ pub(crate) async fn prepare(
         && subagent_model_overrides.iter().all(|(_, selection)| {
             matches!(selection, crate::model::SubagentModelOverride::Disabled)
         });
+    let subagent_model_choices =
+        if !compacting && request.subagent_type_name.is_none() && !subagents_disabled {
+            SubagentModelChoices::from_models(&store.models().await?)
+        } else {
+            SubagentModelChoices::default()
+        };
     let mut checkpoint_prompt = compiler.prompt_spec(
         checkpoint_mode,
         &model,
@@ -243,6 +249,7 @@ pub(crate) async fn prepare(
             &request_context,
             base_messages.as_deref().unwrap_or_default(),
             model.context_window_tokens,
+            &subagent_model_choices,
         )?
     } else {
         None
@@ -288,6 +295,7 @@ pub(crate) async fn prepare(
                     &request_context,
                     base_messages.as_deref().unwrap_or_default(),
                     model.context_window_tokens,
+                    &subagent_model_choices,
                 )?,
             }
         }
@@ -379,6 +387,7 @@ pub(crate) async fn prepare(
         &conversation_id,
         &model,
         subagent_models.clone(),
+        subagent_model_choices.clone(),
         subagents_disabled,
         &subagent_model_overrides,
         checkpoint.goal().clone(),
@@ -638,6 +647,7 @@ fn exec_context(
     conversation_id: &ConversationId,
     model: &ModelSpec,
     subagent_models: SubagentModelRegistry,
+    subagent_model_choices: SubagentModelChoices,
     subagents_disabled: bool,
     overrides: &[(
         crate::model::SubagentKind,
@@ -667,6 +677,7 @@ fn exec_context(
         default_subagent_model: model.model_id.clone(),
         subagent_overrides,
         subagent_models,
+        subagent_model_choices,
         allow_subagents: request.subagent_type_name.is_none() && !subagents_disabled,
         subagents_disabled,
         terminals_folder: request_context

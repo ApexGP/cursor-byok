@@ -37,6 +37,9 @@ const AGENT_GOAL_CONTINUATION_GATE: &str = "agent_goal_continuation";
 /// The local agent Tool generator only exposes CreateGoal/UpdateGoal when this
 /// feature flag is on.
 const ENABLE_GOAL_TOOLS_GATE: &str = "enableGoalTools";
+/// Statsig treats gates missing from the local bootstrap as false, so the
+/// local agent host must opt into interrupting a running subagent explicitly.
+const SUBAGENT_SUPPORT_INTERRUPT_GATE: &str = "subagent_support_interrupt";
 const LOCAL_RULE: &str = "local_enabled";
 const LEGACY_LOCAL_USER_ID: &str = "local_ultra";
 
@@ -203,6 +206,7 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
     let input_schema_json_key = statsig_key(config, MCP_INPUT_SCHEMA_JSON_GATE);
     let goal_continuation_key = statsig_key(config, AGENT_GOAL_CONTINUATION_GATE);
     let goal_tools_key = statsig_key(config, ENABLE_GOAL_TOOLS_GATE);
+    let subagent_interrupt_key = statsig_key(config, SUBAGENT_SUPPORT_INTERRUPT_GATE);
     let now = chrono::Utc::now().timestamp_millis() as u64;
     let root = config
         .as_object_mut()
@@ -233,6 +237,10 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
         gate(&goal_continuation_key, true),
     );
     gates.insert(goal_tools_key.clone(), gate(&goal_tools_key, true));
+    gates.insert(
+        subagent_interrupt_key.clone(),
+        gate(&subagent_interrupt_key, true),
+    );
     tracing::info!(
         hash_used,
         retries_key = %retries_key,
@@ -243,7 +251,8 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
         input_schema_json_key = %input_schema_json_key,
         goal_continuation_key = %goal_continuation_key,
         goal_tools_key = %goal_tools_key,
-        "patched Cursor Statsig gates (agent host + websocket disabled, MCP meta + goals enabled)"
+        subagent_interrupt_key = %subagent_interrupt_key,
+        "patched Cursor Statsig gates (agent host + websocket disabled, MCP meta + goals + subagent interrupt enabled)"
     );
     Ok(())
 }
@@ -333,6 +342,10 @@ mod tests {
             config["feature_gates"][MCP_INPUT_SCHEMA_JSON_GATE]["value"],
             true
         );
+        assert_eq!(
+            config["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
+            true
+        );
     }
 
     #[test]
@@ -377,8 +390,13 @@ mod tests {
         assert_eq!(config["user"]["customIDs"]["teamID"], "123");
         let mcp_gate = statsig_key(&config, META_MCP_TOOL_GATE);
         let agent_host_gate = statsig_key(&config, AGENT_HOST_GATE);
+        let subagent_interrupt_gate = statsig_key(&config, SUBAGENT_SUPPORT_INTERRUPT_GATE);
         assert_eq!(config["feature_gates"][&mcp_gate]["value"], true);
         assert_eq!(config["feature_gates"][&agent_host_gate]["value"], false);
+        assert_eq!(
+            config["feature_gates"][&subagent_interrupt_gate]["value"],
+            true
+        );
         assert!(message.generated_at_ms > 1);
     }
 
@@ -392,6 +410,10 @@ mod tests {
         );
         assert_eq!(default["feature_gates"][META_MCP_TOOL_GATE]["value"], true);
         assert_eq!(default["feature_gates"][MCP_META_SLIM_GATE]["value"], true);
+        assert_eq!(
+            default["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
+            true
+        );
 
         let official = local_statsig_bootstrap(Some("auth0|user_123")).unwrap();
         assert_eq!(official["user"]["userID"], "auth0|user_123");
@@ -485,6 +507,10 @@ mod tests {
         assert_eq!(
             config["feature_gates"][AGENT_WEBSOCKET_GATE]["value"],
             false
+        );
+        assert_eq!(
+            config["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
+            true
         );
     }
 }
