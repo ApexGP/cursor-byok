@@ -115,32 +115,20 @@ impl ConversationOutput {
         if let Err(error) = &result {
             if !self.superseded.is_cancelled() {
                 self.abort_execs().await;
-                let (category, summary) = match error {
-                    Error::Provider(_) | Error::Http(_) => ("provider", error.to_string()),
-                    Error::Store(_) | Error::Database(_) | Error::Migration(_) => {
-                        ("store", error.to_string())
-                    }
-                    _ => (
-                        "protocol",
-                        match error {
-                            Error::Protocol(message) => message.clone(),
-                            _ => error.to_string(),
-                        },
-                    ),
-                };
-                let _ = self
-                    .store
-                    .finish_run(
-                        self.run.run_id(),
-                        crate::store::RunStatus::Failed,
-                        None,
-                        Some((category, summary.as_str())),
-                    )
-                    .await;
-                self.run.cancel();
+                self.run.fail(session_failure(error));
             }
         }
         result
+    }
+
+    async fn wait_worker<T>(&self, receiver: oneshot::Receiver<T>) -> Result<Option<T>> {
+        tokio::select! {
+            biased;
+            _ = self.superseded.cancelled() => Ok(None),
+            result = receiver => result
+                .map(Some)
+                .map_err(|_| Error::Protocol("checkpoint worker stopped".into())),
+        }
     }
 
     async fn run_inner(&mut self) -> Result<RunFinish> {
@@ -581,10 +569,12 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            match receiver
-                                .await
-                                .map_err(|_| Error::Protocol("checkpoint worker stopped".into()))?
-                            {
+                            let Some(result) = self.wait_worker(receiver).await? else {
+                                worker.abort();
+                                self.abort_execs().await;
+                                return Ok(RunFinish::Transport(TransportFinish::Cancelled));
+                            };
+                            match result {
                                 Ok(checkpoint) => {
                                     context_tokens = checkpoint_context_tokens(&checkpoint);
                                     compaction_checkpoint = Some(checkpoint);
@@ -617,10 +607,12 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            match receiver
-                                .await
-                                .map_err(|_| Error::Protocol("checkpoint worker stopped".into()))?
-                            {
+                            let Some(result) = self.wait_worker(receiver).await? else {
+                                worker.abort();
+                                self.abort_execs().await;
+                                return Ok(RunFinish::Transport(TransportFinish::Cancelled));
+                            };
+                            match result {
                                 Ok(checkpoints) => {
                                     final_checkpoint = Some(checkpoints);
                                     state.barrier.complete(Ok(()));
@@ -661,10 +653,12 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            let result = published
-                                .await
-                                .map_err(|_| Error::Protocol("checkpoint worker stopped".into()))?
-                                .map_err(Error::Protocol);
+                            let Some(result) = self.wait_worker(published).await? else {
+                                worker.abort();
+                                self.abort_execs().await;
+                                return Ok(RunFinish::Transport(TransportFinish::Cancelled));
+                            };
+                            let result = result.map_err(Error::Protocol);
                             match result {
                                 Ok(()) => state.barrier.complete(Ok(())),
                                 Err(error) => {
@@ -710,12 +704,12 @@ impl ConversationOutput {
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
                             if requires_ready {
-                                let result = published
-                                    .await
-                                    .map_err(|_| {
-                                        Error::Protocol("checkpoint worker stopped".into())
-                                    })?
-                                    .map_err(Error::Protocol);
+                                let Some(result) = self.wait_worker(published).await? else {
+                                    worker.abort();
+                                    self.abort_execs().await;
+                                    return Ok(RunFinish::Transport(TransportFinish::Cancelled));
+                                };
+                                let result = result.map_err(Error::Protocol);
                                 match result {
                                     Ok(()) => state.barrier.complete(Ok(())),
                                     Err(error) => {
@@ -1099,6 +1093,17 @@ fn checkpoint_context_tokens(checkpoint: &pb::ConversationStateStructure) -> Opt
         .token_details
         .as_ref()
         .map(|details| u64::from(details.used_tokens))
+}
+
+fn session_failure(error: &Error) -> RunFailure {
+    match error {
+        Error::Provider(_) | Error::Http(_) => RunFailure::Provider(error.to_string()),
+        Error::Store(_) | Error::Database(_) | Error::Migration(_) => {
+            RunFailure::Store(error.to_string())
+        }
+        Error::Protocol(message) => RunFailure::Protocol(message.clone()),
+        _ => RunFailure::Protocol(error.to_string()),
+    }
 }
 
 #[cfg(test)]

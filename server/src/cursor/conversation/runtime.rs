@@ -861,11 +861,10 @@ fn spawn_run_request(
     tokio::spawn(async move {
         let _finished = FinishGeneration(generation.finished.clone());
         if let Some(previous_finished) = previous_finished {
-            tokio::select! {
-                biased;
-                _ = generation.superseded.cancelled() => return,
-                _ = previous_finished.cancelled() => {}
-            }
+            // Wait unconditionally so chained replacements (`A -> B -> C`) on
+            // the same transport cannot release `B.finished` while `A` is still
+            // shutting down.
+            previous_finished.cancelled().await;
         }
         if generation.superseded.is_cancelled() {
             return;
@@ -1010,13 +1009,6 @@ fn spawn_run_request(
                         _ = generation.superseded.cancelled() => return,
                         _ = registry.wait_until_idle(&prepared.conversation_id) => {}
                     }
-                    if let Ok(checkpoint) = dependencies
-                        .store
-                        .ensure_conversation(&prepared.conversation_id)
-                        .await
-                    {
-                        prepared.base_checkpoint_id = checkpoint;
-                    }
                 }
                 CommandResult::RunEnded => {
                     prepared.initial_messages.clear();
@@ -1034,7 +1026,74 @@ fn spawn_run_request(
                 }
             }
         }
-        let pending = registry.take_pending(&prepared.conversation_id).await;
+        if generation.superseded.is_cancelled() {
+            return;
+        }
+
+        let run_id = prepared.run_id.clone();
+        let conversation_id = prepared.conversation_id.clone();
+        let (port, core, run_handle) = crate::run::channel(run_id.clone(), 256);
+        *generation.run.lock() = Some(run_handle.clone());
+        if generation.superseded.is_cancelled() {
+            run_handle.cancel();
+            port.phase.finish();
+            *generation.run.lock() = None;
+            return;
+        }
+        let pending = if context.background_completion {
+            match registry
+                .activate_if_idle_with_pending(
+                    conversation_id.clone(),
+                    run_id.clone(),
+                    run_handle.clone(),
+                    generation.superseded.clone(),
+                    generation.finished.clone(),
+                )
+                .await
+            {
+                Some(pending) => pending,
+                None => {
+                    run_handle.cancel();
+                    port.phase.finish();
+                    *generation.run.lock() = None;
+                    let finish = if generation.superseded.is_cancelled() {
+                        RunFinish::Transport(TransportFinish::Cancelled)
+                    } else {
+                        RunFinish::Transport(TransportFinish::Success)
+                    };
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish,
+                        })
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            if !registry
+                .activate(
+                    conversation_id.clone(),
+                    run_id.clone(),
+                    run_handle.clone(),
+                    generation.superseded.clone(),
+                    generation.finished.clone(),
+                )
+                .await
+            {
+                run_handle.cancel();
+                port.phase.finish();
+                *generation.run.lock() = None;
+                let _ = handle
+                    .command(TransportCommand::RunFinished {
+                        generation: generation.id,
+                        finish: RunFinish::Transport(TransportFinish::Cancelled),
+                    })
+                    .await;
+                return;
+            }
+            registry.take_pending(&conversation_id).await
+        };
         if !pending.is_empty() {
             let mut messages = pending
                 .into_iter()
@@ -1050,22 +1109,72 @@ fn spawn_run_request(
                 prepared.base_checkpoint_id = checkpoint;
             }
         }
-        if generation.superseded.is_cancelled() {
-            return;
+        if !prepared.initial_messages.is_empty() {
+            match dependencies
+                .store
+                .match_checkpoint_prefix(
+                    &prepared.conversation_id,
+                    prepared.base_checkpoint_id,
+                    &prepared.initial_messages,
+                )
+                .await
+            {
+                Ok((checkpoint, reused)) => {
+                    prepared.base_checkpoint_id = checkpoint;
+                    prepared.initial_messages.drain(..reused);
+                }
+                Err(error) => {
+                    run_handle.cancel();
+                    port.phase.finish();
+                    registry.release(&conversation_id, &run_id).await;
+                    if generation
+                        .run
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|run| run.run_id() == &run_id)
+                    {
+                        *generation.run.lock() = None;
+                    }
+                    let finish = if generation.superseded.is_cancelled() {
+                        RunFinish::Transport(TransportFinish::Cancelled)
+                    } else {
+                        tracing::error!(
+                            request_id = handle.request_id(),
+                            %error,
+                            "failed to align prepared checkpoints with conversation head"
+                        );
+                        RunFinish::Transport(TransportFinish::Failed(error))
+                    };
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish,
+                        })
+                        .await;
+                    return;
+                }
+            }
         }
-
-        let run_id = prepared.run_id.clone();
-        let conversation_id = prepared.conversation_id.clone();
-        let (port, core, run_handle) = crate::run::channel(run_id.clone(), 256);
-        *generation.run.lock() = Some(run_handle.clone());
         if generation.superseded.is_cancelled() {
             run_handle.cancel();
-            *generation.run.lock() = None;
+            port.phase.finish();
+            registry.release(&conversation_id, &run_id).await;
+            if generation
+                .run
+                .lock()
+                .as_ref()
+                .is_some_and(|run| run.run_id() == &run_id)
+            {
+                *generation.run.lock() = None;
+            }
+            let _ = handle
+                .command(TransportCommand::RunFinished {
+                    generation: generation.id,
+                    finish: RunFinish::Transport(TransportFinish::Cancelled),
+                })
+                .await;
             return;
         }
-        registry
-            .activate(conversation_id.clone(), run_id.clone(), run_handle.clone())
-            .await;
         let cancellation = run_handle.cancellation();
         let engine = RunEngine::new(dependencies.store.clone(), dependencies.provider.clone());
         let core_run = tokio::spawn(async move { engine.run(prepared, port, cancellation).await });
@@ -1112,14 +1221,12 @@ fn spawn_run_request(
         {
             *generation.run.lock() = None;
         }
-        if !generation.superseded.is_cancelled() {
-            let _ = handle
-                .command(TransportCommand::RunFinished {
-                    generation: generation.id,
-                    finish,
-                })
-                .await;
-        }
+        let _ = handle
+            .command(TransportCommand::RunFinished {
+                generation: generation.id,
+                finish,
+            })
+            .await;
     });
 }
 

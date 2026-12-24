@@ -662,3 +662,87 @@ fn kv_ack(id: u32) -> pb::AgentClientMessage {
         )),
     }
 }
+
+#[tokio::test]
+async fn concurrent_background_completions_coalesce_without_superseding_each_other() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response("bg-call-1", "handled first batch"));
+    provider.push(stop_response("bg-call-2", "handled second batch"));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+
+    let first = registry.get_or_create("concurrent-bg-1").await.unwrap();
+    let second = registry.get_or_create("concurrent-bg-2").await.unwrap();
+    let first_task = tokio::spawn(async move {
+        drive_forwarded_completion(
+            &first,
+            completion_run(
+                "bg-child-1",
+                "concurrent-bg-run-1",
+                pb::ConversationStateStructure::default(),
+            ),
+        )
+        .await
+    });
+    let second_task = tokio::spawn(async move {
+        drive_forwarded_completion(
+            &second,
+            completion_run(
+                "bg-child-2",
+                "concurrent-bg-run-2",
+                pb::ConversationStateStructure::default(),
+            ),
+        )
+        .await
+    });
+
+    first_task.await.unwrap();
+    second_task.await.unwrap();
+
+    let statuses: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT status, failure_summary FROM runs
+         WHERE conversation_id = 'parent-conversation'
+         ORDER BY created_at_ms",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert!(!statuses.is_empty());
+    assert!(
+        statuses
+            .iter()
+            .all(|(status, summary)| status == "completed" && summary.is_none()),
+        "concurrent background completions must never cancel or fail each other: {statuses:?}"
+    );
+
+    let messages = store
+        .load_current_messages(&cursor_server::model::ConversationId::new(
+            "parent-conversation",
+        ))
+        .await
+        .unwrap();
+    let event_ids: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message.runtime_event_id.as_deref())
+        .collect();
+    assert!(
+        event_ids
+            .contains(&"background-completed:BACKGROUND_TASK_KIND_SUBAGENT:bg-child-1:task-call"),
+        "missing bg-child-1 in {event_ids:?}"
+    );
+    assert!(
+        event_ids
+            .contains(&"background-completed:BACKGROUND_TASK_KIND_SUBAGENT:bg-child-2:task-call"),
+        "missing bg-child-2 in {event_ids:?}"
+    );
+}

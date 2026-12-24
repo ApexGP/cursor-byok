@@ -773,3 +773,521 @@ fn kv_ack(id: u32) -> pb::AgentClientMessage {
         )),
     }
 }
+
+fn kv_error(id: u32, message: &str) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::KvClientMessage(
+            pb::KvClientMessage {
+                id,
+                message: Some(pb::kv_client_message::Message::SetBlobResult(
+                    pb::SetBlobResult {
+                        error: Some(pb::Error {
+                            message: message.into(),
+                        }),
+                    },
+                )),
+            },
+        )),
+    }
+}
+
+fn run_request_for(
+    conversation_id: &str,
+    run_id: &str,
+    text: &str,
+    message_id: &str,
+) -> pb::AgentClientMessage {
+    pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::RunRequest(
+            pb::AgentRunRequest {
+                action: Some(pb::ConversationAction {
+                    action: Some(pb::conversation_action::Action::UserMessageAction(
+                        pb::UserMessageAction {
+                            user_message: Some(pb::UserMessage {
+                                text: text.into(),
+                                message_id: message_id.into(),
+                                mode: pb::AgentMode::Agent as i32,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                conversation_id: Some(conversation_id.into()),
+                run_id: Some(run_id.into()),
+                requested_model: Some(pb::RequestedModel {
+                    model_id: "test-model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+async fn drive_stream_to_end(
+    handle: &cursor_server::cursor::TransportHandle,
+    mut output: tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>,
+    start_seqno: i64,
+) -> (serde_json::Value, String) {
+    let mut seqno = start_seqno;
+    let mut text = String::new();
+    let end = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .expect("stream timed out waiting for terminal frame")
+            .expect("stream closed before terminal frame");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                let _ = handle
+                    .command(TransportCommand::Append {
+                        seqno,
+                        message: Box::new(kv_ack(kv.id)),
+                    })
+                    .await;
+                seqno += 1;
+            }
+            Some(pb::agent_server_message::Message::InteractionUpdate(update)) => {
+                if let Some(pb::interaction_update::Message::TextDelta(delta)) = update.message {
+                    text.push_str(&delta.text);
+                }
+            }
+            _ => {}
+        }
+    };
+    (end, text)
+}
+
+#[tokio::test]
+async fn cross_transport_run_request_replaces_active_run_without_ownership_error() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "replacement-call".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("replacement ok".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+
+    // Start Run A on transport 1 and wait until it owns the conversation and
+    // is blocked in its provider call (having already committed initial messages).
+    let first = registry.get_or_create("cross-req-1").await.unwrap();
+    let first_output = first.subscribe();
+    first
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "cross-conv",
+                "cross-req-1",
+                "same turn",
+                "shared-user-msg",
+            )),
+        })
+        .await
+        .unwrap();
+    let first_handle = first.clone();
+    let first_task =
+        tokio::spawn(async move { drive_stream_to_end(&first_handle, first_output, 1).await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while provider.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first run should reach provider");
+
+    // Start Run B on a DIFFERENT transport for the SAME conversation and same
+    // user message id (reproducing a reconnect/retry while Run A is still live).
+    let second = registry.get_or_create("cross-req-2").await.unwrap();
+    let second_output = second.subscribe();
+    second
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "cross-conv",
+                "cross-req-2",
+                "same turn",
+                "shared-user-msg",
+            )),
+        })
+        .await
+        .unwrap();
+    let second_handle = second.clone();
+    let second_task =
+        tokio::spawn(async move { drive_stream_to_end(&second_handle, second_output, 1).await });
+
+    let (first_end, _) = first_task.await.unwrap();
+    let (second_end, second_text) = second_task.await.unwrap();
+
+    assert_eq!(
+        first_end["error"]["code"].as_str(),
+        Some("canceled"),
+        "superseded transport must close as canceled, not internal/store error: {first_end}"
+    );
+    assert!(second_end.get("error").is_none(), "{second_end}");
+    assert_eq!(second_text, "replacement ok");
+
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT cursor_request_id, status, failure_summary
+         FROM runs
+         WHERE conversation_id = 'cross-conv'
+         ORDER BY created_at_ms, run_id",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("cross-req-1".into(), "cancelled".into(), None),
+            ("cross-req-2".into(), "completed".into(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cross_transport_replacement_unblocks_stalled_kv_checkpoint_worker() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "replacement-after-kv-stall".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("recovered after stall".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+
+    // Transport 1 never ACKs KV SetBlobArgs so its CheckpointWorker is stalled
+    // at InitialMessages CommitBarrier.
+    let first = registry.get_or_create("stall-req-1").await.unwrap();
+    let mut first_output = first.subscribe();
+    first
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "stall-conv",
+                "stall-req-1",
+                "stalled turn",
+                "stall-user-msg",
+            )),
+        })
+        .await
+        .unwrap();
+    // Wait until transport 1 emits its first KvServerMessage (proving worker is waiting for ACK).
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = first_output.recv().await.expect("first output open");
+            let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            assert_eq!(flags & connect::END_STREAM_FLAG, 0);
+            let server = pb::AgentServerMessage::decode(payload).unwrap();
+            if matches!(
+                server.message,
+                Some(pb::agent_server_message::Message::KvServerMessage(_))
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first transport should stall on KV SET");
+
+    // Transport 2 supersedes transport 1 for the same conversation and ACKs its own KV messages.
+    let second = registry.get_or_create("stall-req-2").await.unwrap();
+    let second_output = second.subscribe();
+    second
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "stall-conv",
+                "stall-req-2",
+                "stalled turn",
+                "stall-user-msg",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let (second_end, second_text) = drive_stream_to_end(&second, second_output, 1).await;
+    assert!(second_end.get("error").is_none(), "{second_end}");
+    assert_eq!(second_text, "recovered after stall");
+
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT cursor_request_id, status, failure_summary
+         FROM runs
+         WHERE conversation_id = 'stall-conv'
+         ORDER BY created_at_ms, run_id",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("stall-req-1".into(), "cancelled".into(), None),
+            ("stall-req-2".into(), "completed".into(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn output_session_failure_records_real_error_without_ownership_race() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "kv-fail-call".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("should not finish".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry.get_or_create("kv-reject-req").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "kv-reject-conv",
+                "kv-reject-req",
+                "hello",
+                "kv-reject-user",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let mut seqno = 1;
+    let end = loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .expect("terminal frame");
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = server.message {
+            let _ = handle
+                .command(TransportCommand::Append {
+                    seqno,
+                    message: Box::new(kv_error(kv.id, "disk full")),
+                })
+                .await;
+            seqno += 1;
+        }
+    };
+    assert!(end.get("error").is_some(), "expected stream error: {end}");
+
+    let (status, failure_category, failure_summary): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, failure_category, failure_summary
+             FROM runs
+             WHERE cursor_request_id = 'kv-reject-req'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(failure_category.as_deref(), Some("protocol"));
+    let summary = failure_summary.expect("failure summary must be recorded");
+    assert!(
+        summary.contains("disk full"),
+        "expected real KV error summary, got: {summary}"
+    );
+    assert!(
+        !summary.contains("no longer owns conversation"),
+        "output failure must not race RunEngine into ownership error: {summary}"
+    );
+    let conversation = store
+        .conversation(&cursor_server::model::ConversationId::new("kv-reject-conv"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(conversation.active_run_id, None);
+}
+
+#[tokio::test]
+async fn chained_cross_transport_replacements_serialize_ownership() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "chain-next-1".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("next 1".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "chain-next-2".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("next 2".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+
+    // Run A starts and blocks in provider call.
+    let first = registry.get_or_create("chain-req-1").await.unwrap();
+    let first_output = first.subscribe();
+    first
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "chain-conv",
+                "chain-req-1",
+                "turn a",
+                "msg-a",
+            )),
+        })
+        .await
+        .unwrap();
+    let first_handle = first.clone();
+    let first_task =
+        tokio::spawn(async move { drive_stream_to_end(&first_handle, first_output, 1).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while provider.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Run A should reach provider");
+
+    // Run B and Run C arrive back-to-back on separate transports for the same conversation.
+    let second = registry.get_or_create("chain-req-2").await.unwrap();
+    let second_output = second.subscribe();
+    let third = registry.get_or_create("chain-req-3").await.unwrap();
+    let third_output = third.subscribe();
+
+    second
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "chain-conv",
+                "chain-req-2",
+                "turn b",
+                "msg-b",
+            )),
+        })
+        .await
+        .unwrap();
+    third
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(run_request_for(
+                "chain-conv",
+                "chain-req-3",
+                "turn c",
+                "msg-c",
+            )),
+        })
+        .await
+        .unwrap();
+
+    let second_handle = second.clone();
+    let second_task =
+        tokio::spawn(async move { drive_stream_to_end(&second_handle, second_output, 1).await });
+    let third_handle = third.clone();
+    let third_task =
+        tokio::spawn(async move { drive_stream_to_end(&third_handle, third_output, 1).await });
+
+    let (first_end, _) = first_task.await.unwrap();
+    let (second_end, _) = second_task.await.unwrap();
+    let (third_end, _) = third_task.await.unwrap();
+
+    assert_eq!(
+        first_end["error"]["code"].as_str(),
+        Some("canceled"),
+        "Run A must be canceled cleanly: {first_end}"
+    );
+    let mut completed = 0;
+    for end in [second_end, third_end] {
+        if end.get("error").is_none() {
+            completed += 1;
+        } else {
+            assert_eq!(
+                end["error"]["code"].as_str(),
+                Some("canceled"),
+                "superseded run must cancel cleanly: {end}"
+            );
+        }
+    }
+    assert!(
+        completed >= 1,
+        "at least one replacement run must complete cleanly"
+    );
+
+    let failed_runs: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT run_id, failure_summary FROM runs
+         WHERE conversation_id = 'chain-conv' AND status = 'failed'",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        failed_runs.is_empty(),
+        "no run may fail with ownership errors during chained replacements: {failed_runs:?}"
+    );
+}

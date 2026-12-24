@@ -518,4 +518,41 @@ mod tests {
         );
         assert_eq!(store.latest_context_usage("other").await.unwrap(), None);
     }
+
+    #[tokio::test]
+    async fn latest_context_usage_uses_conversation_index_without_temp_btree() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("plan.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let details: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT usage_json, message_count FROM llm_calls
+             WHERE conversation_id = ?
+               AND json_extract(usage_json, '$.context_input_tokens') IS NOT NULL
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT 1",
+        )
+        .bind("conversation")
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect();
+
+        let plan = details.join("\n");
+        assert!(
+            plan.contains("USING INDEX llm_calls_conversation"),
+            "expected llm_calls_conversation index scan, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "unexpected temporary B-tree sort in query plan:\n{plan}"
+        );
+    }
 }

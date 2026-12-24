@@ -465,7 +465,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(checksum_after, checksum_before);
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
             assert_eq!(checkpoint_table_exists, 1);
             assert_eq!(argument_error_column_exists, 1);
             assert_eq!(config_hash_column_exists, 1);
@@ -550,6 +550,57 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn adds_llm_calls_conversation_index_and_preserves_existing_rows() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let historical = migrator_with_line_endings(MigrationLineEndings::Lf);
+        let before_index = Migrator {
+            migrations: Cow::Owned(historical.iter().take(11).cloned().collect()),
+            ..Migrator::DEFAULT
+        };
+        before_index.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO llm_calls(
+                call_id, run_id, conversation_id, provider_call_index, model_id,
+                display_name, provider_type, provider_url, request_type, request_url,
+                status, message_count, tool_count, detailed, created_at_ms
+             ) VALUES (
+                'call-legacy', 'run-legacy', 'conv-legacy', 0, 'model-legacy',
+                'Legacy Model', 'openai', 'https://example.com/v1/responses',
+                'openai', 'https://example.com/v1/responses',
+                'completed', 2, 0, 0, 123456
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run(&pool, Path::new("llm-calls-conversation-index.db"))
+            .await
+            .unwrap();
+
+        let index_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'llm_calls_conversation'
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let preserved: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM llm_calls WHERE call_id = 'call-legacy'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(index_exists, 1);
+        assert_eq!(preserved, 1);
     }
 
     #[test]

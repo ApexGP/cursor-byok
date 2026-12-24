@@ -823,7 +823,7 @@ mod tests {
         let json = serde_json::to_string(&evidence).unwrap();
 
         for allowed in [
-            "\"schemaVersion\":11",
+            "\"schemaVersion\":12",
             "\"journalMode\"",
             "\"runId\":\"run-1\"",
             "\"status\":\"failed\"",

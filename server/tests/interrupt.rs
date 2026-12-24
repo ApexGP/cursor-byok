@@ -2007,3 +2007,76 @@ fn subagent_aborted(id: u32) -> pb::AgentClientMessage {
         )),
     }
 }
+
+#[tokio::test]
+async fn cancelled_run_before_claim_cannot_steal_live_ownership() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let conversation_id = ConversationId::new("reverse-preempt-conversation");
+    let base_checkpoint_id = store.ensure_conversation(&conversation_id).await.unwrap();
+
+    // Live Run B already claimed conversation ownership in SQLite.
+    let live_prepared = PreparedRun {
+        run_id: RunId::new("live-run-b"),
+        cursor_request_id: None,
+        conversation_id: conversation_id.clone(),
+        kind: RunKind::Root,
+        model: ModelSpec::new("model"),
+        prompt: PromptSpec {
+            instructions: "system".into(),
+            tools: Vec::new(),
+        },
+        initial_messages: Vec::new(),
+        action: RunAction::Start,
+        base_checkpoint_id,
+    };
+    let claimed_b = store.claim_run(&live_prepared).await.unwrap();
+
+    // Stale Run A was cancelled before its RunEngine task reached `claim_run`.
+    let stale_prepared = PreparedRun {
+        run_id: RunId::new("stale-run-a"),
+        cursor_request_id: None,
+        conversation_id: conversation_id.clone(),
+        kind: RunKind::Root,
+        model: ModelSpec::new("model"),
+        prompt: PromptSpec {
+            instructions: "system".into(),
+            tools: Vec::new(),
+        },
+        initial_messages: Vec::new(),
+        action: RunAction::Start,
+        base_checkpoint_id,
+    };
+    let provider = fake_provider::FakeProvider::default();
+    let engine = RunEngine::new(store.clone(), Arc::new(provider));
+    let (port, _session, handle) = run::channel(stale_prepared.run_id.clone(), 16);
+    handle.cancel();
+
+    let outcome = engine
+        .run(stale_prepared, port, handle.cancellation())
+        .await;
+    assert_eq!(outcome, RunOutcome::Cancelled);
+
+    // Run B must still own the conversation and be able to commit checkpoints.
+    let conversation = store.conversation(&conversation_id).await.unwrap().unwrap();
+    assert_eq!(conversation.active_run_id, Some(claimed_b.run_id.clone()));
+    let next_checkpoint = store
+        .append_checkpoint(
+            &conversation_id,
+            &claimed_b.run_id,
+            claimed_b.head_checkpoint_id,
+            &[CanonicalMessage {
+                message_id: "live-msg".into(),
+                role: Role::User,
+                origin: Origin::User,
+                content: cursor_server::model::MessageContent::Parts {
+                    parts: vec![cursor_server::model::ContentPart::Text {
+                        text: "still owns conversation".into(),
+                    }],
+                },
+                runtime_event_id: None,
+            }],
+        )
+        .await
+        .expect("live run must retain ownership after cancelled run exits");
+    assert_ne!(next_checkpoint, claimed_b.head_checkpoint_id);
+}

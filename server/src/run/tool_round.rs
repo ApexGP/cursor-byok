@@ -35,6 +35,9 @@ pub(super) async fn execute(
         calls,
         recovered_started_at_ms,
     } = round;
+    if cancellation.is_cancelled() {
+        return Err(RunOutcome::Cancelled);
+    }
     store
         .create_tool_round(
             &round_id,
@@ -76,11 +79,15 @@ pub(super) async fn execute(
     let mut pending_insertions = insertions;
     while remaining > 0 {
         let command = tokio::select! {
+            biased;
             _ = cancellation.cancelled() => return Err(RunOutcome::Cancelled),
             command = client.commands.recv() => command,
         };
         match command {
             Some(RunCommand::ToolResult(result)) => {
+                if cancellation.is_cancelled() {
+                    return Err(RunOutcome::Cancelled);
+                }
                 let call_id = result.call_id.clone();
                 if completed_call_ids.contains(&call_id) {
                     continue;
@@ -134,6 +141,9 @@ pub(super) async fn execute(
                     .iter()
                     .filter(|call| !completed_call_ids.contains(&call.call_id))
                 {
+                    if cancellation.is_cancelled() {
+                        return Err(RunOutcome::Cancelled);
+                    }
                     let result = ToolResult {
                         call_id: call.call_id.clone(),
                         content: "Tool execution was interrupted by a newer user message.".into(),

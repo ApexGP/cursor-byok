@@ -70,6 +70,9 @@ async fn append_one(
             "runtime message has no event identity".into(),
         ))
     })?;
+    if cancellation.is_cancelled() {
+        return Err(RunOutcome::Cancelled);
+    }
     let (checkpoint, inserted) = store
         .append_message_once(
             &prepared.conversation_id,

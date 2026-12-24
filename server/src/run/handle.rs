@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model::{CanonicalMessage, RunId, ToolResult};
 
-use super::{CommandResult, MessageBatch, RunCommand};
+use super::{CommandResult, MessageBatch, RunCommand, RunFailure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPhase {
@@ -62,6 +62,7 @@ pub struct RunHandle {
     phase: RunPhaseControl,
     commands: mpsc::UnboundedSender<RunCommand>,
     cancellation: CancellationToken,
+    abort_failure: Arc<Mutex<Option<RunFailure>>>,
 }
 
 impl RunHandle {
@@ -70,12 +71,14 @@ impl RunHandle {
         phase: RunPhaseControl,
         commands: mpsc::UnboundedSender<RunCommand>,
         cancellation: CancellationToken,
+        abort_failure: Arc<Mutex<Option<RunFailure>>>,
     ) -> Self {
         Self {
             run_id,
             phase,
             commands,
             cancellation,
+            abort_failure,
         }
     }
 
@@ -151,6 +154,15 @@ impl RunHandle {
     pub fn cancel(&self) {
         self.cancellation.cancel();
         let _ = self.commands.send(RunCommand::Cancel);
+    }
+
+    pub fn fail(&self, failure: RunFailure) {
+        let mut slot = self.abort_failure.lock();
+        if slot.is_none() {
+            *slot = Some(failure);
+        }
+        drop(slot);
+        self.cancel();
     }
 
     pub fn cancellation(&self) -> CancellationToken {

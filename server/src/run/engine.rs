@@ -46,6 +46,22 @@ impl RunEngine {
         mut client: RunPort,
         cancellation: CancellationToken,
     ) -> RunOutcome {
+        if cancellation.is_cancelled() {
+            let outcome = client
+                .take_abort_failure()
+                .map_or(RunOutcome::Cancelled, RunOutcome::Failed);
+            crate::diagnostics::capture_run_outcome(
+                &prepared.run_id.to_string(),
+                &prepared.conversation_id.to_string(),
+                prepared.cursor_request_id.as_deref(),
+                Some(prepared.model.model_id.as_str()),
+                &outcome,
+            );
+            client.phase.finish();
+            let _ = client.events.send(RunEvent::Ended(outcome.clone())).await;
+            tracing::info!(outcome = ?outcome, "Run stopped before claim");
+            return outcome;
+        }
         let claimed = match self.store.claim_run(&prepared).await {
             Ok(claimed) => claimed,
             Err(error) => {
@@ -63,7 +79,7 @@ impl RunEngine {
                 return outcome;
             }
         };
-        let outcome = self
+        let (mut outcome, usage) = self
             .run_claimed(
                 &prepared,
                 claimed.head_checkpoint_id,
@@ -71,8 +87,16 @@ impl RunEngine {
                 &cancellation,
             )
             .await;
-        let usage = outcome.1;
-        let outcome = outcome.0;
+        if matches!(
+            outcome,
+            RunOutcome::Cancelled | RunOutcome::Failed(RunFailure::Client(_))
+        ) {
+            if let Some(failure) = client.take_abort_failure() {
+                outcome = RunOutcome::Failed(failure);
+            } else if cancellation.is_cancelled() {
+                outcome = RunOutcome::Cancelled;
+            }
+        }
         let (status, failure) = match &outcome {
             RunOutcome::Completed => (RunStatus::Completed, None),
             RunOutcome::Cancelled => (RunStatus::Cancelled, None),
@@ -112,6 +136,9 @@ impl RunEngine {
         cancellation: &CancellationToken,
     ) -> (RunOutcome, Option<Usage>) {
         let mut usage = None;
+        if cancellation.is_cancelled() {
+            return (RunOutcome::Cancelled, usage);
+        }
         let mut context_usage_anchor = match self
             .store
             .latest_context_usage(prepared.conversation_id.as_str())
@@ -127,6 +154,9 @@ impl RunEngine {
         if !prepared.initial_messages.is_empty() {
             let mut changed = false;
             for message in &prepared.initial_messages {
+                if cancellation.is_cancelled() {
+                    return (RunOutcome::Cancelled, usage);
+                }
                 match self
                     .store
                     .append_message_once(
@@ -236,6 +266,9 @@ impl RunEngine {
                     }
                     Err(outcome) => return (outcome, usage),
                 }
+            }
+            if cancellation.is_cancelled() {
+                return (RunOutcome::Cancelled, usage);
             }
             let provider_call_index = match self.store.begin_provider_call(&prepared.run_id).await {
                 Ok(index) => index,
@@ -350,6 +383,9 @@ impl RunEngine {
                             }
                             if emit(client, RunEvent::CycleInterrupted).await.is_err() {
                                 return (client_failure(), usage);
+                            }
+                            if cancellation.is_cancelled() {
+                                return (RunOutcome::Cancelled, usage);
                             }
                             checkpoint = match super::messages::append_batches(
                                 &self.store,
@@ -505,6 +541,9 @@ impl RunEngine {
                                     if emit(client, RunEvent::CycleInterrupted).await.is_err() {
                                         return (client_failure(), usage);
                                     }
+                                    if cancellation.is_cancelled() {
+                                        return (RunOutcome::Cancelled, usage);
+                                    }
                                     checkpoint = match super::messages::append_batches(
                                         &self.store,
                                         prepared,
@@ -550,6 +589,10 @@ impl RunEngine {
                     anchored_messages,
                 );
                 accumulate_usage(&mut usage, cycle_usage);
+            }
+            if cancellation.is_cancelled() {
+                let _ = emit(client, RunEvent::CycleInterrupted).await;
+                return (RunOutcome::Cancelled, usage);
             }
 
             if prepared.action == RunAction::Compact {
@@ -879,6 +922,9 @@ impl RunEngine {
         };
         drop(silent_events);
         let _ = drain.await;
+        if cancellation.is_cancelled() {
+            return Err(RunOutcome::Cancelled);
+        }
         let (summary, compaction_usage) = match (break_messages.is_some(), cycle) {
             (true, Ok(cycle)) => (
                 super::compaction::fallback_summary(&compactable),
@@ -1052,12 +1098,13 @@ pub(super) async fn wait_for_state_ready(
 ) -> std::result::Result<(), RunOutcome> {
     let result = tokio::select! {
         biased;
-        result = ready => result,
         _ = cancellation.cancelled() => return Err(RunOutcome::Cancelled),
+        result = ready => result,
     };
     match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(RunOutcome::Failed(RunFailure::Client(error))),
+        Err(_) if cancellation.is_cancelled() => Err(RunOutcome::Cancelled),
         Err(_) => Err(client_failure()),
     }
 }
