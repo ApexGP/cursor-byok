@@ -15,6 +15,7 @@ use crate::{
         report::{BundleLink, DiagnosticReport},
         store::DiagnosticsConfig,
     },
+    network::NetworkClients,
     Error, Result,
 };
 
@@ -53,23 +54,26 @@ pub fn ensure_upload_configured(config: &DiagnosticsConfig) -> Result<&str> {
 }
 
 pub async fn upload_bundle(
+    clients: &NetworkClients,
     config: &DiagnosticsConfig,
     report_id: &str,
     bundle: &Bundle,
 ) -> Result<UploadedBundle> {
-    upload_bundle_with_timeout(config, report_id, bundle, UPLOAD_TIMEOUT).await
+    upload_bundle_with_timeout(clients, config, report_id, bundle, UPLOAD_TIMEOUT).await
 }
 
 async fn upload_bundle_with_timeout(
+    clients: &NetworkClients,
     config: &DiagnosticsConfig,
     report_id: &str,
     bundle: &Bundle,
     timeout: Duration,
 ) -> Result<UploadedBundle> {
     let url = ensure_upload_configured(config)?;
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
+    let client = clients.default_client().await?;
     let response = client
         .post(url)
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/zip")
         .header("X-Report-Id", report_id)
         .header("X-Report-SHA256", &bundle.sha256)
@@ -146,13 +150,14 @@ fn validate_link_url(raw: &str) -> Result<String> {
 /// The sealed zip lives only in the [`Bundle`] local variable and is dropped
 /// when this function returns, whether the upload succeeded or failed.
 pub async fn build_upload_and_link(
+    clients: &NetworkClients,
     config: &DiagnosticsConfig,
     report: &DiagnosticReport,
     log_tail: &LogTail,
 ) -> Result<BundleLink> {
     ensure_upload_configured(config)?;
     let bundle = build_bundle(report, log_tail).await?;
-    let uploaded = upload_bundle(config, &report.report_id, &bundle).await?;
+    let uploaded = upload_bundle(clients, config, &report.report_id, &bundle).await?;
     Ok(BundleLink {
         url: uploaded.url,
         sha256: bundle.sha256,
@@ -234,6 +239,13 @@ mod tests {
         }
     }
 
+    async fn test_clients() -> NetworkClients {
+        let store = crate::store::Store::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        NetworkClients::new(store)
+    }
+
     fn empty_log_tail() -> LogTail {
         LogTail::default()
     }
@@ -311,7 +323,8 @@ mod tests {
         )
         .await;
 
-        let uploaded = upload_bundle(&config(Some(url)), &report_id, &bundle)
+        let clients = test_clients().await;
+        let uploaded = upload_bundle(&clients, &config(Some(url)), &report_id, &bundle)
             .await
             .unwrap();
 
@@ -343,8 +356,9 @@ mod tests {
         let report = test_report(DiagnosticCode::Sync);
         let bundle = build_bundle(&report, &empty_log_tail()).await.unwrap();
         let (url, _) = spawn_mock(StatusCode::INTERNAL_SERVER_ERROR, json!({})).await;
+        let clients = test_clients().await;
 
-        let error = upload_bundle(&config(Some(url)), &report.report_id, &bundle)
+        let error = upload_bundle(&clients, &config(Some(url)), &report.report_id, &bundle)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Protocol(_)), "{error}");
@@ -355,8 +369,9 @@ mod tests {
         let report = test_report(DiagnosticCode::Sync);
         let bundle = build_bundle(&report, &empty_log_tail()).await.unwrap();
         let (url, _) = spawn_mock(StatusCode::CREATED, json!({ "id": "r-1" })).await;
+        let clients = test_clients().await;
 
-        let error = upload_bundle(&config(Some(url)), &report.report_id, &bundle)
+        let error = upload_bundle(&clients, &config(Some(url)), &report.report_id, &bundle)
             .await
             .unwrap_err();
         assert!(
@@ -374,8 +389,9 @@ mod tests {
             json!({ "url": "https://diag.example/r/x", "expiresAt": "soon" }),
         )
         .await;
+        let clients = test_clients().await;
 
-        let error = upload_bundle(&config(Some(url)), &report.report_id, &bundle)
+        let error = upload_bundle(&clients, &config(Some(url)), &report.report_id, &bundle)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Protocol(_)), "{error}");
@@ -385,7 +401,9 @@ mod tests {
     async fn upload_surfaces_connection_failures() {
         let report = test_report(DiagnosticCode::Sync);
         let bundle = build_bundle(&report, &empty_log_tail()).await.unwrap();
+        let clients = test_clients().await;
         let error = upload_bundle(
+            &clients,
             &config(Some("http://127.0.0.1:1/upload".to_string())),
             &report.report_id,
             &bundle,
@@ -407,7 +425,9 @@ mod tests {
 
         let report = test_report(DiagnosticCode::Sync);
         let bundle = build_bundle(&report, &empty_log_tail()).await.unwrap();
+        let clients = test_clients().await;
         let error = upload_bundle_with_timeout(
+            &clients,
             &config(Some(format!("http://{addr}/upload"))),
             &report.report_id,
             &bundle,
@@ -429,7 +449,8 @@ mod tests {
             Some("http://127.0.0.1:1/upload".to_string()),
             temp.path().join("diagnostics"),
         );
-        let result = build_upload_and_link(&configured, &report, &empty_log_tail()).await;
+        let clients = test_clients().await;
+        let result = build_upload_and_link(&clients, &configured, &report, &empty_log_tail()).await;
         assert!(result.is_err());
         assert_no_local_bundle(&configured, &temp);
     }
@@ -448,8 +469,9 @@ mod tests {
         )
         .await;
         let configured = config_with_data_dir(Some(url), temp.path().join("diagnostics"));
+        let clients = test_clients().await;
 
-        let link = build_upload_and_link(&configured, &report, &empty_log_tail())
+        let link = build_upload_and_link(&clients, &configured, &report, &empty_log_tail())
             .await
             .unwrap();
 
@@ -482,8 +504,9 @@ mod tests {
             }),
         )
         .await;
+        let clients = test_clients().await;
 
-        let link = build_upload_and_link(&config(Some(url)), &report, &log_tail)
+        let link = build_upload_and_link(&clients, &config(Some(url)), &report, &log_tail)
             .await
             .unwrap();
         assert_eq!(
@@ -500,6 +523,7 @@ mod tests {
     async fn upload_rejects_non_http_bundle_urls() {
         let report = test_report(DiagnosticCode::Sync);
         let bundle = build_bundle(&report, &empty_log_tail()).await.unwrap();
+        let clients = test_clients().await;
         for bad_url in [
             "javascript:alert(1)",
             "file:///tmp/bundle.zip",
@@ -510,7 +534,7 @@ mod tests {
                 json!({ "url": bad_url, "expiresAt": "2026-12-11T12:34:56Z" }),
             )
             .await;
-            let error = upload_bundle(&config(Some(url)), &report.report_id, &bundle)
+            let error = upload_bundle(&clients, &config(Some(url)), &report.report_id, &bundle)
                 .await
                 .unwrap_err();
             assert!(matches!(error, Error::Protocol(_)), "{bad_url}: {error}");
@@ -530,8 +554,9 @@ mod tests {
             }),
         )
         .await;
+        let clients = test_clients().await;
 
-        let error = upload_bundle(&config(Some(url)), &report.report_id, &bundle)
+        let error = upload_bundle(&clients, &config(Some(url)), &report.report_id, &bundle)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Protocol(_)), "{error}");
@@ -541,9 +566,95 @@ mod tests {
     #[tokio::test]
     async fn build_upload_and_link_requires_configuration_before_building() {
         let report = test_report(DiagnosticCode::Sync);
-        let error = build_upload_and_link(&config(None), &report, &empty_log_tail())
+        let clients = test_clients().await;
+        let error = build_upload_and_link(&clients, &config(None), &report, &empty_log_tail())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Config(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upload_bundle_routes_through_configured_outbound_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let seen_request = Arc::new(Mutex::new(String::new()));
+        let captured_request = seen_request.clone();
+        let proxy_task = tokio::spawn(async move {
+            let (mut socket, _) = proxy_listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "unexpected EOF reading proxied upload request");
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buffer.len() < header_end + content_length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            *captured_request.lock().await = headers;
+            let body =
+                r#"{"url":"https://diag.example/r/r-proxy","expiresAt":"2026-12-11T12:34:56Z"}"#;
+            let response = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let store = crate::store::Store::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        store
+            .set_proxy_settings(crate::store::ProxySettingsInput {
+                mode: crate::store::ProxyMode::Custom,
+                address: format!("http://{proxy_addr}"),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        let clients = NetworkClients::new(store);
+        let report = test_report(DiagnosticCode::Sync);
+        let bundle = build_bundle(&report, &empty_log_tail()).await.unwrap();
+
+        let uploaded = upload_bundle(
+            &clients,
+            &config(Some("http://diag.example/upload".to_string())),
+            &report.report_id,
+            &bundle,
+        )
+        .await
+        .unwrap();
+
+        proxy_task.await.unwrap();
+        assert_eq!(uploaded.url, "https://diag.example/r/r-proxy");
+        assert!(
+            seen_request
+                .lock()
+                .await
+                .starts_with("POST http://diag.example/upload HTTP/1.1"),
+            "expected upload to traverse configured HTTP proxy"
+        );
     }
 }

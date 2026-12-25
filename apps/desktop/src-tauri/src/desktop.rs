@@ -1,5 +1,6 @@
 use std::{
-    process::{Command, ExitCode},
+    path::{Path, PathBuf},
+    process::ExitCode,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -7,22 +8,21 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::{Extension, Json},
-    http::StatusCode,
-    routing::post,
-    Router,
-};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use std::process::Command;
+
 use tauri::{
     async_runtime::JoinHandle, webview::Color, AppHandle, Manager, RunEvent, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
 };
-use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(dev)]
 use cursor_server::config::ConsoleSource;
-use cursor_server::{App, Config, Result};
+use cursor_server::{
+    local_app::{CaState, CursorHarness},
+    App, Config, Result,
+};
 
 #[cfg(not(dev))]
 use crate::frontend;
@@ -37,83 +37,163 @@ struct DesktopRuntime {
     server: Mutex<Option<JoinHandle<Result<()>>>>,
     exiting: AtomicBool,
     server_addr: std::net::SocketAddr,
+    harness: CursorHarness,
 }
 
 #[tauri::command]
-fn open_terminal_with_command(command: String) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = command;
-        Command::new("open").args(["-a", "Terminal"]).status()?;
-        Ok(())
+async fn open_ca_install_terminal(
+    runtime: tauri::State<'_, DesktopRuntime>,
+) -> std::result::Result<(), String> {
+    let status = runtime
+        .harness
+        .status()
+        .await
+        .map_err(|error| format!("failed to inspect local CA status: {error}"))?;
+    if matches!(status.ca, CaState::Missing | CaState::Invalid) {
+        return Err("local CA certificate is not initialized".into());
     }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/C", "start", "cmd", "/K", &command])
-            .spawn()?;
-        Ok(())
+    if status.ca_install_command.is_none() {
+        return Err("CA installation terminal is not supported on this platform".into());
     }
-    #[cfg(target_os = "linux")]
-    {
-        const TERMINALS: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &["-e"]),
-            ("gnome-terminal", &["--"]),
-            ("konsole", &["-e"]),
-            ("xfce4-terminal", &["--execute"]),
-            ("alacritty", &["-e"]),
-            ("kitty", &[]),
-        ];
-        let script = format!("{command}; exec bash");
-        for (terminal, separator) in TERMINALS {
-            let mut process = Command::new(terminal);
-            process.args(*separator);
-            process.arg("bash").arg("-c").arg(&script);
-            match process.spawn() {
-                Ok(_) => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(tauri::Error::from(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no supported terminal emulator found",
-        )))
+    let cert_path = managed_ca_cert_path()?;
+    if !cert_path.is_file() {
+        return Err("local CA certificate file is missing".into());
     }
+    launch_ca_install_terminal(&cert_path)
 }
 
-#[derive(serde::Deserialize)]
-struct OpenExternalUrlRequest {
-    url: String,
+fn managed_ca_cert_path() -> std::result::Result<PathBuf, String> {
+    let data_dir = cursor_server::config::managed_data_dir()
+        .map_err(|error| format!("failed to resolve local CA directory: {error}"))?;
+    Ok(data_dir.join("ca").join("ca.crt"))
 }
 
-fn open_external_url(app: &AppHandle, url: &str) -> std::result::Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("only absolute HTTP and HTTPS URLs are allowed".into());
+#[cfg(any(target_os = "macos", test))]
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_ca_install_script(cert_path: &Path) -> String {
+    let escaped = shell_single_quote(&cert_path.to_string_lossy());
+    format!(
+        "#!/bin/sh\nset -x\nsudo security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain {escaped}\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_ca_install_script(cert_path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = cert_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("CA certificate path has no parent directory"))?;
+    let script_path = dir.join("install-ca.command");
+    let temp_path = dir.join(format!(".install-ca.{}.tmp", std::process::id()));
+    let script = macos_ca_install_script(cert_path);
+    std::fs::write(&temp_path, script.as_bytes())?;
+    std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::rename(&temp_path, &script_path)?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(script_path)
+}
+
+#[cfg(target_os = "macos")]
+fn launch_ca_install_terminal(cert_path: &Path) -> std::result::Result<(), String> {
+    let script_path = write_macos_ca_install_script(cert_path)
+        .map_err(|error| format!("failed to prepare CA install script: {error}"))?;
+    let status = Command::new("open")
+        .args(["-a", "Terminal"])
+        .arg(&script_path)
+        .status()
+        .map_err(|error| format!("failed to open Terminal: {error}"))?;
+    if !status.success() {
+        return Err(format!("Terminal exited with status {status}"));
     }
-
-    app.opener()
-        .open_url(parsed.as_str(), None::<&str>)
-        .map_err(|error| format!("failed to open URL: {error}"))
+    Ok(())
 }
 
-async fn open_external_url_handler(
-    Extension(app): Extension<AppHandle>,
-    Json(request): Json<OpenExternalUrlRequest>,
-) -> std::result::Result<StatusCode, (StatusCode, String)> {
-    open_external_url(&app, &request.url)
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_ca_cert_path(cert_path: &Path) -> std::result::Result<&str, String> {
+    let cert = cert_path
+        .to_str()
+        .ok_or_else(|| "local CA certificate path contains invalid UTF-8".to_string())?;
+    if cert.contains(['"', '\r', '\n', '\0']) {
+        return Err("local CA certificate path contains unsupported characters".into());
+    }
+    Ok(cert)
 }
 
-fn desktop_api_router(app: AppHandle) -> Router {
-    Router::new()
-        .route(
-            "/__byok-api__/api/desktop/open-external-url",
-            post(open_external_url_handler),
+#[cfg(target_os = "windows")]
+fn launch_ca_install_terminal(cert_path: &Path) -> std::result::Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let cert = validate_windows_ca_cert_path(cert_path)?;
+    Command::new("cmd.exe")
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .env("CURSOR_BYOK_CA_CERT", cert)
+        .args(["/D", "/K"])
+        .raw_arg("certutil -addstore -f Root \"%CURSOR_BYOK_CA_CERT%\"")
+        .spawn()
+        .map_err(|error| format!("failed to open Command Prompt: {error}"))?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_anchor_and_refresh() -> (PathBuf, &'static str) {
+    const LINUX_ANCHOR_NAME: &str = "cursor-byok-local-ca.crt";
+    if Path::new("/etc/pki/ca-trust/source/anchors").is_dir() {
+        (
+            PathBuf::from("/etc/pki/ca-trust/source/anchors").join(LINUX_ANCHOR_NAME),
+            "sudo cp -- \"$1\" \"$2\" && sudo update-ca-trust extract; exec bash",
         )
-        .layer(Extension(app))
+    } else if Path::new("/etc/ca-certificates/trust-source/anchors").is_dir() {
+        (
+            PathBuf::from("/etc/ca-certificates/trust-source/anchors").join(LINUX_ANCHOR_NAME),
+            "sudo cp -- \"$1\" \"$2\" && sudo update-ca-trust extract; exec bash",
+        )
+    } else {
+        (
+            PathBuf::from("/usr/local/share/ca-certificates").join(LINUX_ANCHOR_NAME),
+            "sudo cp -- \"$1\" \"$2\" && sudo update-ca-certificates; exec bash",
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn launch_ca_install_terminal(cert_path: &Path) -> std::result::Result<(), String> {
+    const TERMINALS: &[(&str, &[&str])] = &[
+        ("x-terminal-emulator", &["-e"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("xfce4-terminal", &["--execute"]),
+        ("alacritty", &["-e"]),
+        ("kitty", &[]),
+    ];
+    let (anchor_path, script) = linux_anchor_and_refresh();
+    for (terminal, separator) in TERMINALS {
+        let mut process = Command::new(terminal);
+        process.args(*separator);
+        process
+            .arg("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("cursor-byok-ca-install")
+            .arg(cert_path)
+            .arg(&anchor_path);
+        match process.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("failed to launch {terminal}: {error}")),
+        }
+    }
+    Err("no supported terminal emulator found".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn launch_ca_install_terminal(_cert_path: &Path) -> std::result::Result<(), String> {
+    Err("CA installation terminal is not supported on this platform".into())
 }
 
 fn create_main_window(
@@ -194,7 +274,7 @@ pub fn run() -> ExitCode {
 
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            open_terminal_with_command,
+            open_ca_install_terminal,
             crate::update::check_portable_update,
             crate::update::install_portable_update,
         ])
@@ -228,8 +308,7 @@ pub fn run() -> ExitCode {
                 ));
                 config
             };
-            let server = tauri::async_runtime::block_on(App::new(config))?
-                .merge_router(desktop_api_router(app.handle().clone()));
+            let server = tauri::async_runtime::block_on(App::new(config))?;
             #[cfg(not(dev))]
             let server = server.merge_router(frontend::router(app.handle().clone()));
             let listener = tauri::async_runtime::block_on(server.bind())?;
@@ -264,6 +343,7 @@ pub fn run() -> ExitCode {
                 server: Mutex::new(Some(task)),
                 exiting: AtomicBool::new(false),
                 server_addr: address,
+                harness,
             });
             if desktop_settings.silent_start && started_by_autostart {
                 tracing::info!("silent autostart enabled; starting without the main window");
@@ -288,7 +368,7 @@ pub fn run() -> ExitCode {
         // 转发服务继续在托盘后台运行;code 为 Some 时是显式退出请求。
         RunEvent::ExitRequested { code, api, .. } => match code {
             None => api.prevent_exit(),
-            Some(_) => {
+            Some(exit_code) => {
                 let runtime = app.state::<DesktopRuntime>();
                 if !runtime.exiting.swap(true, Ordering::AcqRel) {
                     api.prevent_exit();
@@ -308,7 +388,7 @@ pub fn run() -> ExitCode {
                                 Err(_) => tracing::warn!("desktop server shutdown timed out"),
                             }
                         }
-                        app.exit(0);
+                        app.exit(exit_code);
                     });
                 }
             }
@@ -324,4 +404,39 @@ pub fn run() -> ExitCode {
     });
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_ca_install_script_quotes_special_path_characters() {
+        let path = Path::new("/Users/o'malley $(id) `uname`; rm -rf /ca.crt");
+        let script = macos_ca_install_script(path);
+        assert!(script.starts_with("#!/bin/sh\nset -x\n"));
+        assert!(script.contains(
+            "sudo security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain '/Users/o'\\''malley $(id) `uname`; rm -rf /ca.crt'\n"
+        ));
+    }
+
+    #[test]
+    fn windows_ca_cert_path_validation_rejects_control_and_quote_chars() {
+        assert!(validate_windows_ca_cert_path(Path::new(
+            r"C:\Users\Alice & Bob\.cursor-byok-v3\ca\ca.crt"
+        ))
+        .is_ok());
+        assert!(validate_windows_ca_cert_path(Path::new("C:\\bad\"path\\ca.crt")).is_err());
+        assert!(validate_windows_ca_cert_path(Path::new("C:\\bad\npath\\ca.crt")).is_err());
+    }
+
+    #[test]
+    fn linux_refresh_script_uses_positional_args_without_interpolation() {
+        let (anchor, script) = linux_anchor_and_refresh();
+        assert_eq!(
+            anchor.file_name().and_then(|name| name.to_str()),
+            Some("cursor-byok-local-ca.crt")
+        );
+        assert!(script.contains("sudo cp -- \"$1\" \"$2\""));
+    }
 }

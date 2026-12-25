@@ -284,10 +284,10 @@ The desktop binds the service to loopback, embeds the frontend under
 control plane is a local management API; it has no multi-user authentication and
 must not be exposed to untrusted networks.
 
-There are three update manifests with different formats: Tauri `latest.json`,
-legacy `update.json`, and Windows portable `portable-latest.json`. Do not mix
-them. Releases are owner-gated and use signed or checksummed artifacts; version
-bumps and release changes are maintainer work, not part of a feature PR.
+There are two signed update manifests: Tauri `latest.json` (macOS/Linux) and
+Windows portable `portable-latest.json` (Windows portable zip). Do not mix
+them. Releases are owner-gated and use signed artifacts; version bumps and
+release changes are maintainer work, not part of a feature PR.
 
 Startup sync repairs Cursor's persisted composer cache (`state.vscdb`) while
 Cursor is stopped: a composer whose `chatGenerationUUID` is still set but that

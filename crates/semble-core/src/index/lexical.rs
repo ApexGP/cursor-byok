@@ -14,7 +14,7 @@ use super::{IndexedDefinition, IndexedFile};
 
 static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^\s*(?:(?:export|default|async|declare|public|private|protected|static|pub(?:\([^)]*\))?)\s+)*(?:function|fn|def|class|struct|enum|trait|interface|type|record|module|namespace|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        r"(?m)^\s*(?:(?:export|default|async|declare|public|private|protected|static|pub(?:\([^)]*\))?)\s+)*(?:func\s+(?:\([^)]*\)\s+)?|(?:function|fn|def|class|struct|enum|trait|interface|type|record|module|namespace|protocol)\s+)([A-Za-z_][A-Za-z0-9_]*)",
     )
     .expect("static declaration regex")
 });
@@ -128,13 +128,19 @@ impl SymbolIndex {
     }
 
     pub fn exact_symbol(&self, query: &str, chunks: &[Chunk], limit: usize) -> Vec<(usize, f32)> {
-        let symbol = query
-            .rsplit([':', '.', '>'])
-            .find(|part| !part.is_empty())
-            .unwrap_or(query)
-            .trim()
-            .to_ascii_lowercase();
+        let symbol = query_symbol_name(query);
         self.rank_symbol(&symbol, chunks, limit)
+    }
+
+    /// Returns chunk indices that define the symbol named by `query`.
+    pub fn definition_chunks(&self, query: &str) -> HashSet<usize> {
+        let symbol = query_symbol_name(query);
+        self.definitions_by_symbol
+            .get(&symbol)
+            .into_iter()
+            .flatten()
+            .map(|&position| self.definitions[position].chunk)
+            .collect()
     }
 
     pub fn inferred_symbols(
@@ -289,6 +295,15 @@ pub fn extract_definitions(chunks: &[Chunk]) -> Vec<IndexedDefinition> {
         }
     }
     definitions
+}
+
+fn query_symbol_name(query: &str) -> String {
+    query
+        .rsplit([':', '.', '>'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(query)
+        .trim()
+        .to_ascii_lowercase()
 }
 
 fn symbol_parts(symbol: &str) -> Vec<String> {

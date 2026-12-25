@@ -54,41 +54,47 @@ fn save<T>(path: &Path, value: &T) -> Result<()>
 where
     T: serde::Serialize,
 {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::InvalidRequest("snapshot path has no parent".into()))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => return Err(Error::InvalidRequest("snapshot path has no parent".into())),
+    };
     fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
-    let temporary = parent.join(format!(".cache-{}-{}.tmp", std::process::id(), now_nanos()));
     let bytes = bincode::serde::encode_to_vec(value, bincode::config::standard())
         .map_err(|error| Error::Serialization(error.to_string()))?;
-    let mut file = fs::File::create(&temporary).map_err(|error| Error::io(&temporary, error))?;
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| Error::io(&temporary, error))?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| Error::io(path, error))?;
-    }
-    fs::rename(&temporary, path).map_err(|error| Error::io(path, error))
-}
-
-fn now_nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |value| value.as_nanos())
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".cache-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|error| Error::io(parent, error))?;
+    temporary
+        .as_file_mut()
+        .write_all(&bytes)
+        .and_then(|_| temporary.as_file().sync_all())
+        .map_err(|error| Error::io(temporary.path(), error))?;
+    temporary
+        .persist(path)
+        .map_err(|error| Error::io(path, error.error))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
+
     use crate::{
         config::INDEX_FORMAT_VERSION, index::IndexedFile, source::FileStamp, Chunk, ContentType,
     };
 
     use super::*;
 
-    fn snapshot() -> IndexSnapshot {
+    fn snapshot_with_identity(identity: &str) -> IndexSnapshot {
         IndexSnapshot {
             format_version: INDEX_FORMAT_VERSION,
-            source_identity: "source".into(),
+            source_identity: identity.into(),
             model_id: "test-model".into(),
             dimensions: 2,
             desired_chunk_bytes: 128,
@@ -112,6 +118,10 @@ mod tests {
                 vectors: vec![127, 0],
             }],
         }
+    }
+
+    fn snapshot() -> IndexSnapshot {
+        snapshot_with_identity("source")
     }
 
     #[test]
@@ -140,5 +150,91 @@ mod tests {
             .lexical
             .exact_symbol("missing", &loaded.chunks, 1)
             .is_empty());
+    }
+
+    #[test]
+    fn save_snapshot_atomically_replaces_existing_file_without_leaving_temp_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.bin");
+        let first = snapshot_with_identity("first");
+        let second = snapshot_with_identity("second");
+
+        save_snapshot(&path, &first).unwrap();
+        save_snapshot(&path, &second).unwrap();
+
+        let loaded = load_snapshot(&path).unwrap().unwrap();
+        assert_eq!(loaded.source_identity, "second");
+
+        let remaining = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, vec!["index.bin"]);
+    }
+
+    #[test]
+    fn concurrent_snapshot_writes_and_reads_never_observe_missing_or_corrupt_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Arc::new(directory.path().join("index.bin"));
+        let first = Arc::new(snapshot_with_identity("first"));
+        let second = Arc::new(snapshot_with_identity("second"));
+        save_snapshot(&path, &first).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+
+        let mut writers = Vec::new();
+        for worker in 0..3 {
+            let path = path.clone();
+            let first = first.clone();
+            let second = second.clone();
+            let barrier = barrier.clone();
+            writers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..25 {
+                    let value = if (worker + round) % 2 == 0 {
+                        &first
+                    } else {
+                        &second
+                    };
+                    save_snapshot(&path, value).unwrap();
+                }
+            }));
+        }
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let path = path.clone();
+            let done = done.clone();
+            let barrier = barrier.clone();
+            readers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut reads = 0usize;
+                while !done.load(Ordering::Relaxed) || reads < 10 {
+                    let loaded = load_snapshot(&path)
+                        .expect("atomic replace must never produce corrupt bytes")
+                        .expect("atomic replace must never leave target missing");
+                    assert!(matches!(
+                        loaded.source_identity.as_str(),
+                        "first" | "second"
+                    ));
+                    reads += 1;
+                }
+            }));
+        }
+
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+
+        let remaining = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, vec!["index.bin"]);
     }
 }

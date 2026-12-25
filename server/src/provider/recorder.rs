@@ -11,7 +11,10 @@ use tokio::sync::Mutex;
 
 use crate::{
     model::{NewLlmCall, Usage},
-    store::{BufferedLlmChunk, Store},
+    store::{
+        BufferedLlmChunk, Store, LLM_CALL_STATUS_CANCELLED, LLM_CALL_STATUS_COMPLETED,
+        LLM_CALL_STATUS_ERROR,
+    },
     Result,
 };
 
@@ -264,13 +267,18 @@ impl CallRecorder {
     }
 
     pub async fn completed(&self, reason: FinishReason) -> Result<()> {
-        self.finish("completed", Some(finish_reason(reason)), None, None)
-            .await
+        self.finish(
+            LLM_CALL_STATUS_COMPLETED,
+            Some(finish_reason(reason)),
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn failed(&self, error: &crate::Error) -> Result<()> {
         self.finish(
-            "error",
+            LLM_CALL_STATUS_ERROR,
             None,
             Some(error_kind(error)),
             Some(&error.to_string()),
@@ -279,7 +287,8 @@ impl CallRecorder {
     }
 
     pub async fn cancelled(&self) -> Result<()> {
-        self.finish("cancelled", None, None, None).await
+        self.finish(LLM_CALL_STATUS_CANCELLED, None, None, None)
+            .await
     }
 
     async fn finish(

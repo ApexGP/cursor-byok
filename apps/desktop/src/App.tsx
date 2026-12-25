@@ -48,8 +48,8 @@ export function App() {
   }, []);
 
   return (
-    <DiagnosticsErrorBoundary>
-      <TooltipProvider>
+    <TooltipProvider>
+      <DiagnosticsErrorBoundary>
         <HashRouter>
           <Routes>
             <Route path="calls/:callId" element={<CallDetailsPage />} />
@@ -64,10 +64,10 @@ export function App() {
             </Route>
           </Routes>
         </HashRouter>
-        <DiagnosticsButton />
-        <AppMessages />
-      </TooltipProvider>
-    </DiagnosticsErrorBoundary>
+      </DiagnosticsErrorBoundary>
+      <DiagnosticsButton />
+      <AppMessages />
+    </TooltipProvider>
   );
 }
 

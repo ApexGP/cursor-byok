@@ -6,7 +6,9 @@ use crate::{
     Error, Result,
 };
 
-use super::{now_ms, Store};
+use super::{
+    now_ms, Store, LLM_CALL_STATUS_CANCELLED, LLM_CALL_STATUS_ERROR, LLM_CALL_STATUS_RUNNING,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
@@ -213,10 +215,10 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let (call_status, call_error_kind, call_error_message) = match terminal_status {
-            "cancelled" => ("cancelled", None, None),
-            "failed" => ("error", category, summary),
+            "cancelled" => (LLM_CALL_STATUS_CANCELLED, None, None),
+            "failed" => (LLM_CALL_STATUS_ERROR, category, summary),
             "completed" => (
-                "error",
+                LLM_CALL_STATUS_ERROR,
                 Some("internal"),
                 Some("Run completed before LLM call reached a terminal state"),
             ),
@@ -229,7 +231,7 @@ impl Store {
         sqlx::query(
             "UPDATE llm_calls SET status = ?, finished_at_ms = ?,
              duration_ms = MAX(0, ? - created_at_ms), error_kind = ?, error_message = ?
-             WHERE run_id = ? AND status = 'running'",
+             WHERE run_id = ? AND status = ?",
         )
         .bind(call_status)
         .bind(now)
@@ -237,6 +239,7 @@ impl Store {
         .bind(call_error_kind)
         .bind(call_error_message)
         .bind(run_id.as_str())
+        .bind(LLM_CALL_STATUS_RUNNING)
         .execute(&mut *tx)
         .await?;
         let released = sqlx::query(

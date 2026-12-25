@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use crate::{
     embedding::{Embedder, ModelAssets, StaticEmbedder},
     index::{tokenize, Bm25Match, IndexRepository, LoadedIndex},
-    source::{canonical_source_root, RemoteRepository},
+    source::{canonical_source_file, canonical_source_root_within},
     types::snippet,
     ContentType, Error, FindRelatedRequest, IndexStats, Result, SearchRequest, SearchResponse,
     SearchResult, SembleConfig,
@@ -26,7 +26,6 @@ const NATURAL_LANGUAGE_SEMANTIC_WEIGHT: f32 = 0.5;
 const SYMBOL_SEMANTIC_WEIGHT: f32 = 0.3;
 
 pub struct SearchEngine {
-    config: SembleConfig,
     repository: IndexRepository,
 }
 
@@ -61,13 +60,13 @@ impl SearchEngine {
     }
 
     pub fn with_embedder(config: SembleConfig, embedder: Arc<dyn Embedder>) -> Self {
-        let repository = IndexRepository::new(config.clone(), embedder);
-        Self { config, repository }
+        let repository = IndexRepository::new(config, embedder);
+        Self { repository }
     }
 
     /// Opens a prepared index and incrementally refreshes changed source files.
     pub fn prepare(&self, repo: &Path, content: &[ContentType]) -> Result<IndexStats> {
-        let (root, identity) = self.resolve_source(repo)?;
+        let (root, identity) = self.resolve_source(repo, &[])?;
         let content = normalize_content(content);
         let index = self.repository.load_or_build(&root, &identity, &content)?;
         Ok(index_stats(&index))
@@ -75,15 +74,23 @@ impl SearchEngine {
 
     /// Rescans source stamps and incrementally refreshes a prepared index.
     pub fn refresh(&self, repo: &Path, content: &[ContentType]) -> Result<IndexStats> {
-        let (root, identity) = self.resolve_source(repo)?;
+        let (root, identity) = self.resolve_source(repo, &[])?;
         let content = normalize_content(content);
         let index = self.repository.load_or_build(&root, &identity, &content)?;
         Ok(index_stats(&index))
     }
 
     pub fn search(&self, request: SearchRequest) -> Result<SearchResponse> {
+        self.search_within(request, &[])
+    }
+
+    pub fn search_within(
+        &self,
+        request: SearchRequest,
+        allowed_roots: &[PathBuf],
+    ) -> Result<SearchResponse> {
         validate_query(&request.query, request.top_k)?;
-        let (root, identity) = self.resolve_source(&request.repo)?;
+        let (root, identity) = self.resolve_source(&request.repo, allowed_roots)?;
         let content = normalize_content(&request.content);
         let index = self
             .repository
@@ -143,7 +150,13 @@ impl SearchEngine {
         let ranked = prioritize_evidence(
             strong_lexical,
             definitions,
-            rerank(fused, &index.chunks, &request.query, request.top_k),
+            rerank(
+                fused,
+                &index.chunks,
+                &index.lexical,
+                &request.query,
+                request.top_k,
+            ),
             request.top_k,
         );
         response(
@@ -156,12 +169,20 @@ impl SearchEngine {
     }
 
     pub fn find_related(&self, request: FindRelatedRequest) -> Result<SearchResponse> {
+        self.find_related_within(request, &[])
+    }
+
+    pub fn find_related_within(
+        &self,
+        request: FindRelatedRequest,
+        allowed_roots: &[PathBuf],
+    ) -> Result<SearchResponse> {
         if request.line == 0 || request.top_k == 0 {
             return Err(Error::InvalidRequest(
                 "line and top_k must be greater than zero".into(),
             ));
         }
-        let (root, identity) = self.resolve_source(&request.repo)?;
+        let (root, identity) = self.resolve_source(&request.repo, allowed_roots)?;
         let content = normalize_content(&request.content);
         let index = self
             .repository
@@ -209,16 +230,14 @@ impl SearchEngine {
         )
     }
 
-    fn resolve_source(&self, source: &Path) -> Result<(PathBuf, String)> {
-        let value = source.to_string_lossy();
-        if value.starts_with("https://") || value.starts_with("http://") {
-            let remote = RemoteRepository::acquire(&value, &self.config.cache_dir)?;
-            Ok((remote.path, remote.identity))
-        } else {
-            let root = canonical_source_root(source)?;
-            let identity = root.to_string_lossy().into_owned();
-            Ok((root, identity))
-        }
+    fn resolve_source(
+        &self,
+        source: &Path,
+        allowed_roots: &[PathBuf],
+    ) -> Result<(PathBuf, String)> {
+        let root = canonical_source_root_within(source, allowed_roots)?;
+        let identity = root.to_string_lossy().into_owned();
+        Ok((root, identity))
     }
 
     fn encode_query(&self, _index: &LoadedIndex, query: &str) -> Result<Vec<f32>> {
@@ -371,7 +390,7 @@ fn indexed_chunk_text(
         return Ok(chunk.content.clone());
     }
     if !files.contains_key(&chunk.file_path) {
-        let path = root.join(&chunk.file_path);
+        let path = canonical_source_file(root, &chunk.file_path)?;
         let source = std::fs::read_to_string(&path).map_err(|error| Error::io(&path, error))?;
         files.insert(chunk.file_path.clone(), source);
     }
@@ -499,7 +518,7 @@ fn chunk_content(
     if !chunk.content.is_empty() {
         return Ok(snippet(&chunk.content, lines));
     }
-    let path = root.join(&chunk.file_path);
+    let path = canonical_source_file(root, &chunk.file_path)?;
     let source = std::fs::read_to_string(&path).map_err(|error| Error::io(&path, error))?;
     let available = chunk.end_line.saturating_sub(chunk.start_line) + 1;
     let limit = lines.unwrap_or(available).min(available);
@@ -816,5 +835,153 @@ mod tests {
             "dispatch built-in MCP tool calls to the registered server implementation"
         ));
         assert!(!is_literal_query("create a concurrent React DOM root"));
+    }
+
+    #[test]
+    fn disk_loaded_search_boosts_symbol_definition_via_rerank() {
+        let source = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("src")).unwrap();
+        fs::write(
+            source.path().join("src/caller.rs"),
+            "pub fn run_flow() {\n    // invoke AuthTokenGate\n    let _a = AuthTokenGate::check();\n    let _b = AuthTokenGate::check();\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            source.path().join("src/gate.rs"),
+            "pub struct AuthTokenGate {\n    secret: String,\n}\n",
+        )
+        .unwrap();
+
+        let engine =
+            SearchEngine::with_embedder(SembleConfig::new(cache.path()), Arc::new(KeywordEmbedder));
+        engine.prepare(source.path(), &[ContentType::Code]).unwrap();
+        drop(engine);
+
+        let reloaded =
+            SearchEngine::with_embedder(SembleConfig::new(cache.path()), Arc::new(KeywordEmbedder));
+        // Leading space bypasses the exact_symbol short-circuit so rerank() decides the order.
+        let response = reloaded
+            .search(SearchRequest {
+                query: " AuthTokenGate ".into(),
+                repo: source.path().into(),
+                top_k: 2,
+                max_snippet_lines: Some(0),
+                content: vec![ContentType::Code],
+            })
+            .unwrap();
+
+        assert_eq!(response.results.len(), 2);
+        assert_eq!(response.results[0].file_path, "src/gate.rs");
+        assert!(response.results[0].score > response.results[1].score);
+    }
+
+    #[test]
+    fn search_within_enforces_allowed_workspace_roots() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join("crates/app/src")).unwrap();
+        fs::write(
+            workspace.path().join("crates/app/src/auth.rs"),
+            "pub fn authenticate_request() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.path().join("secret.rs"),
+            "pub fn authenticate_secret() {}\n",
+        )
+        .unwrap();
+
+        let engine =
+            SearchEngine::with_embedder(SembleConfig::new(cache.path()), Arc::new(KeywordEmbedder));
+        let allowed = vec![workspace.path().to_path_buf()];
+
+        let ok = engine
+            .search_within(
+                SearchRequest::new("authenticate", workspace.path().join("crates/app")),
+                &allowed,
+            )
+            .unwrap();
+        assert_eq!(ok.results[0].file_path, "src/auth.rs");
+
+        assert!(matches!(
+            engine.search_within(SearchRequest::new("authenticate", outside.path()), &allowed),
+            Err(Error::UnsafePath(_))
+        ));
+        assert!(matches!(
+            engine.find_related_within(
+                FindRelatedRequest {
+                    repo: outside.path().to_path_buf(),
+                    file_path: "secret.rs".into(),
+                    line: 1,
+                    top_k: 1,
+                    max_snippet_lines: Some(0),
+                    content: vec![ContentType::Code],
+                },
+                &allowed,
+            ),
+            Err(Error::UnsafePath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_demand_snippet_read_rejects_escaping_symlink_after_indexing() {
+        use std::os::unix::fs::symlink;
+
+        let (source, cache, engine) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        fs::write(&secret, "pub fn leaked_secret() {}\n").unwrap();
+
+        engine.prepare(source.path(), &[ContentType::Code]).unwrap();
+        drop(engine);
+
+        let reloaded =
+            SearchEngine::with_embedder(SembleConfig::new(cache.path()), Arc::new(KeywordEmbedder));
+        // Warm the in-memory search cache from disk (chunks have empty runtime `content`).
+        let warm = reloaded
+            .search(SearchRequest {
+                query: "authenticate request".into(),
+                repo: source.path().into(),
+                top_k: 1,
+                max_snippet_lines: Some(0),
+                content: vec![ContentType::Code],
+            })
+            .unwrap();
+        assert_eq!(warm.results[0].file_path, "src/auth.rs");
+
+        // Replace an indexed file with a symlink pointing outside the repository root.
+        let auth_file = source.path().join("src/auth.rs");
+        fs::remove_file(&auth_file).unwrap();
+        symlink(&secret, &auth_file).unwrap();
+
+        let root = canonical_source_root_within(source.path(), &[]).unwrap();
+        let chunk = crate::Chunk {
+            file_path: "src/auth.rs".into(),
+            start_line: 1,
+            end_line: 1,
+            language: Some("rust".into()),
+            content: String::new(),
+        };
+        assert!(matches!(
+            chunk_content(&root, &chunk, Some(5)),
+            Err(Error::UnsafePath(_))
+        ));
+        let mut files = HashMap::new();
+        assert!(matches!(
+            indexed_chunk_text(&chunk, &root, &mut files),
+            Err(Error::UnsafePath(_))
+        ));
+        // End-to-end search within the cache window refuses to read through the escaping symlink.
+        let result = reloaded.search(SearchRequest {
+            query: "authenticate request".into(),
+            repo: source.path().into(),
+            top_k: 1,
+            max_snippet_lines: Some(2),
+            content: vec![ContentType::Code],
+        });
+        assert!(matches!(result, Err(Error::UnsafePath(_))));
     }
 }

@@ -273,7 +273,7 @@ export function CursorSettingsPage() {
     if (appStore.getSnapshot().cursorHarness?.ca !== "ready") setWaitingForCaRefresh(false);
   };
   const openCaTerminal = () => {
-    if (caCommand) void api.openCursorCaInstallTerminal(caCommand).catch((cause) => message(errorText(cause)));
+    if (caCommand) void api.openCursorCaInstallTerminal().catch((cause) => message(errorText(cause)));
     setCaCommand(null);
     setWaitingForCaRefresh(true);
   };

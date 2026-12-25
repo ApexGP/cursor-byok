@@ -171,17 +171,20 @@ async fn generate(
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
                 deadline_hit = true;
+                cancellation.cancel();
                 break;
             }
             match tokio::time::timeout(wait, stream.next()).await {
                 Err(_) => {
                     deadline_hit = true;
+                    cancellation.cancel();
                     break;
                 }
                 Ok(None) => break,
                 Ok(Some(event)) => match event? {
                     ModelEvent::TextDelta(delta) => accumulated.push_str(&delta),
                     ModelEvent::ToolCallStart { .. } => {
+                        cancellation.cancel();
                         return Err(Error::Provider(
                             "commit message generation must not invoke tools".into(),
                         ));
@@ -403,5 +406,80 @@ mod tests {
             repo_context: Some("repo".into()),
         });
         assert_eq!(filled, "{\"context\":\"背景\",\"repo_context\":\"repo\"}");
+    }
+
+    struct HangingProvider {
+        initial_delta: Option<String>,
+        captured_cancellation: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    }
+
+    impl Provider for HangingProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            cancellation: CancellationToken,
+        ) -> crate::provider::ProviderStream {
+            *self.captured_cancellation.lock().unwrap() = Some(cancellation.clone());
+            let initial_delta = self.initial_delta.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                if let Some(delta) = initial_delta {
+                    let _ = tx.send(Ok(ModelEvent::TextDelta(delta))).await;
+                }
+                cancellation.cancelled().await;
+            });
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+        }
+    }
+
+    #[tokio::test]
+    async fn soft_deadline_cancels_underlying_provider_stream() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let provider = Arc::new(HangingProvider {
+            initial_delta: Some("feat: partial commit message".into()),
+            captured_cancellation: captured.clone(),
+        });
+        let invocation = build_invocation(&CommitSettings::default(), "test-model", "diff".into());
+
+        // `soft_deadline` subtracts 700ms from `client_timeout`, leaving a 50ms budget.
+        let generated = generate(provider, invocation, Some(Duration::from_millis(750)))
+            .await
+            .unwrap();
+
+        assert_eq!(generated, "feat: partial commit message");
+        let token = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("provider must receive cancellation token");
+        assert!(
+            token.is_cancelled(),
+            "soft deadline must cancel the provider CancellationToken"
+        );
+    }
+
+    #[tokio::test]
+    async fn soft_deadline_without_output_still_cancels_provider_stream() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let provider = Arc::new(HangingProvider {
+            initial_delta: None,
+            captured_cancellation: captured.clone(),
+        });
+        let invocation = build_invocation(&CommitSettings::default(), "test-model", "diff".into());
+
+        let error = generate(provider, invocation, Some(Duration::from_millis(750)))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Provider(_)), "{error}");
+        let token = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("provider must receive cancellation token");
+        assert!(
+            token.is_cancelled(),
+            "soft deadline must cancel the provider CancellationToken even when empty"
+        );
     }
 }

@@ -1,13 +1,16 @@
 //! Correlates Tool completion events and gates final result delivery.
 use std::collections::BTreeMap;
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, model::limit_tool_result_text};
+use serde_json::Value;
+
+use crate::cursor::protocol::proto::agent::v1 as pb;
 
 const KIB: usize = 1024;
 const READ_CONTENT_LIMIT: usize = 64 * KIB;
 const READ_BINARY_LIMIT: usize = 32 * KIB;
 const SHELL_STREAM_LIMIT: usize = 16 * KIB;
 const SHELL_INTERLEAVED_LIMIT: usize = 32 * KIB;
+const SHELL_RESULT_LIMIT: usize = 128 * KIB;
 const GREP_CONTENT_LIMIT: usize = 32 * KIB;
 const GREP_MATCH_LIMIT: usize = 2 * KIB;
 const GREP_MATCHES_PER_FILE: usize = 100;
@@ -636,6 +639,139 @@ fn gate_generate_image(tool: &mut pb::GenerateImageToolCall) {
     }
 }
 
+fn limit_tool_result_text(name: &str, content: &str) -> String {
+    let Some(limit) = replay_limit(name) else {
+        return content.to_string();
+    };
+    let content = match name.trim() {
+        "GenerateImage" => compact_generate_image(content),
+        "Shell" => compact_shell(content),
+        "PatchEdit" | "PatchEditLines" | "PatchEditSpan" | "StrReplace" | "Edit" | "Write" => {
+            compact_edit(name, content)
+        }
+        _ => None,
+    }
+    .unwrap_or_else(|| content.to_string());
+    truncate_text(name, &content, limit)
+}
+
+fn replay_limit(name: &str) -> Option<usize> {
+    match name.trim() {
+        "GenerateImage" | "WebSearch" => Some(WEB_SEARCH_LIMIT),
+        "Read" => Some(READ_CONTENT_LIMIT),
+        "Shell" => Some(SHELL_RESULT_LIMIT),
+        "Grep" | "Glob" => Some(GREP_CONTENT_LIMIT),
+        "PatchEdit" | "PatchEditLines" | "PatchEditSpan" | "StrReplace" => {
+            Some(PATCH_EDIT_RESULT_LIMIT)
+        }
+        "Edit" | "EditNotebook" | "Write" | "WebFetch" => Some(EDIT_RESULT_LIMIT),
+        "CallMcpTool" | "FetchMcpResource" | "ListMcpResources" | "GetMcpTools"
+        | "SembleSearch" | "SembleFindRelated" => Some(MCP_TEXT_LIMIT),
+        _ => None,
+    }
+}
+
+fn compact_generate_image(content: &str) -> Option<String> {
+    let mut value = serde_json::from_str::<Value>(content.trim()).ok()?;
+    if !replace_image_data(&mut value) {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
+fn replace_image_data(value: &mut Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            let mut changed = false;
+            for (key, child) in object.iter_mut() {
+                if matches!(key.as_str(), "image_data" | "imageData") {
+                    if let Value::String(data) = child {
+                        if data.starts_with("[base64 image data omitted from replay; bytes=") {
+                            continue;
+                        }
+                        *child = Value::String(format!(
+                            "[base64 image data omitted from replay; bytes={}]",
+                            data.trim().len()
+                        ));
+                        changed = true;
+                        continue;
+                    }
+                }
+                changed |= replace_image_data(child);
+            }
+            changed
+        }
+        Value::Array(items) => items.iter_mut().any(replace_image_data),
+        _ => false,
+    }
+}
+
+fn compact_shell(content: &str) -> Option<String> {
+    let mut value = serde_json::from_str::<Value>(content.trim()).ok()?;
+    if !compact_shell_fields(&mut value) {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
+fn compact_shell_fields(value: &mut Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            let mut changed = false;
+            for (key, child) in object.iter_mut() {
+                if let Value::String(text) = child {
+                    let limit = match key.as_str() {
+                        "stdout" | "stderr" => Some(SHELL_STREAM_LIMIT),
+                        "interleaved_output" | "interleavedOutput" => Some(SHELL_INTERLEAVED_LIMIT),
+                        _ => None,
+                    };
+                    if let Some(limit) = limit {
+                        let next = truncate_edges(&format!("Shell {key}"), text, limit);
+                        if next != *text {
+                            *text = next;
+                            changed = true;
+                        }
+                        continue;
+                    }
+                }
+                changed |= compact_shell_fields(child);
+            }
+            changed
+        }
+        Value::Array(items) => items.iter_mut().any(compact_shell_fields),
+        _ => false,
+    }
+}
+
+fn compact_edit(name: &str, content: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(content.trim()).ok()?;
+    let success = value.get("success")?.as_object()?;
+    let diff = success
+        .get("diff_string")
+        .or_else(|| success.get("diffString"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_text(name, text, edit_limit(name)));
+    if let Some(diff) = diff {
+        return Some(serde_json::json!({"success": {"diff_string": diff}}).to_string());
+    }
+    let after = success
+        .get("after_full_file_content")
+        .or_else(|| success.get("afterFullFileContent"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_text(name, text, edit_limit(name)));
+    after
+        .map(|after| serde_json::json!({"success": {"after_full_file_content": after}}).to_string())
+}
+
+fn edit_limit(name: &str) -> usize {
+    match name.trim() {
+        "PatchEdit" | "PatchEditLines" | "PatchEditSpan" | "StrReplace" => PATCH_EDIT_RESULT_LIMIT,
+        _ => EDIT_RESULT_LIMIT,
+    }
+}
+
 fn truncate_text(tool_name: &str, content: &str, limit: usize) -> String {
     if content.len() <= limit {
         return content.to_string();
@@ -694,18 +830,49 @@ fn truncate_edges(tool_name: &str, content: &str, limit: usize) -> String {
     }
     let original = content.len();
     let mut shown = limit;
+    let mut previous = None;
     loop {
         let notice = format!(
             "\n\n[truncated: {tool_name} result exceeded {limit} bytes; omitted middle; showing {shown} of {original} bytes]\n\n"
         );
-        let available = limit.saturating_sub(notice.len());
+        if notice.len() >= limit {
+            return utf8_prefix(content, limit).to_string();
+        }
+        let available = limit - notice.len();
         let head = utf8_prefix(content, available / 2);
-        let tail = utf8_suffix(content, available.saturating_sub(head.len()));
+        let tail = utf8_suffix(content, available - head.len());
         let next_shown = head.len().saturating_add(tail.len());
-        if next_shown == shown {
+        if next_shown == shown || previous == Some(next_shown) {
+            return truncated_edges_with_notice(tool_name, content, limit, original, next_shown);
+        }
+        previous = Some(shown);
+        shown = next_shown;
+    }
+}
+
+fn truncated_edges_with_notice(
+    tool_name: &str,
+    content: &str,
+    limit: usize,
+    original: usize,
+    initial_cap: usize,
+) -> String {
+    let mut cap = initial_cap;
+    loop {
+        let head = utf8_prefix(content, cap / 2);
+        let tail = utf8_suffix(content, cap.saturating_sub(head.len()));
+        let kept_len = head.len().saturating_add(tail.len());
+        let notice = format!(
+            "\n\n[truncated: {tool_name} result exceeded {limit} bytes; omitted middle; showing {kept_len} of {original} bytes]\n\n"
+        );
+        if notice.len() >= limit {
+            return utf8_prefix(content, limit).to_string();
+        }
+        let available = limit - notice.len();
+        if kept_len <= available {
             return format!("{head}{notice}{tail}");
         }
-        shown = next_shown;
+        cap = available;
     }
 }
 
@@ -893,5 +1060,68 @@ mod tests {
                  showing 200 of 250 resources]"
             )
         );
+    }
+
+    #[test]
+    fn truncate_edges_never_exceeds_limit_or_loops_on_tiny_or_oscillating_budgets() {
+        let ascii = "x".repeat(300);
+        for limit in 0..=260 {
+            let output = truncate_edges("Shell stdout", &ascii, limit);
+            assert!(
+                output.len() <= limit,
+                "ascii limit {limit} produced {} bytes: {output:?}",
+                output.len()
+            );
+        }
+
+        let multibyte = "😀".repeat(120);
+        for limit in 0..=260 {
+            let output = truncate_edges("Shell stdout", &multibyte, limit);
+            assert!(
+                output.len() <= limit,
+                "utf8 limit {limit} produced {} bytes",
+                output.len()
+            );
+            if let Some((head, rest)) = output.split_once("\n\n[truncated:") {
+                let (notice, tail) = rest.split_once("]\n\n").expect("closing notice delimiter");
+                let actual = head.len() + tail.len();
+                assert!(
+                    notice.contains(&format!("showing {actual} of {}", multibyte.len())),
+                    "edge notice must report exact kept byte count: {output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn limit_tool_result_text_compacts_shell_edit_and_generate_image_results() {
+        let image = serde_json::json!({
+            "success": { "image_data": "A".repeat(128) }
+        })
+        .to_string();
+        let compacted_image = limit_tool_result_text("GenerateImage", &image);
+        assert!(compacted_image.contains("[base64 image data omitted from replay; bytes=128]"));
+
+        let shell = serde_json::json!({
+            "stdout": "s".repeat(SHELL_STREAM_LIMIT + 500)
+        })
+        .to_string();
+        let compacted_shell = limit_tool_result_text("Shell", &shell);
+        assert!(compacted_shell.contains("omitted middle"));
+        assert!(compacted_shell.len() <= SHELL_RESULT_LIMIT);
+
+        let patch = serde_json::json!({
+            "success": {
+                "diff_string": "d".repeat(PATCH_EDIT_RESULT_LIMIT + 500),
+                "after_full_file_content": "f".repeat(10_000)
+            }
+        })
+        .to_string();
+        let compacted_patch = limit_tool_result_text("PatchEdit", &patch);
+        assert!(compacted_patch.len() <= PATCH_EDIT_RESULT_LIMIT);
+        assert!(!compacted_patch.contains("after_full_file_content"));
+
+        let unknown = "z".repeat(10_000);
+        assert_eq!(limit_tool_result_text("UnknownTool", &unknown), unknown);
     }
 }

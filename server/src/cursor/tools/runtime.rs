@@ -1,6 +1,7 @@
 //! Tracks running Tool executions and coordinates cancellation and cleanup.
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -57,6 +58,7 @@ pub struct ExecContext {
     pub allow_subagents: bool,
     pub subagents_disabled: bool,
     pub terminals_folder: String,
+    pub workspace_paths: Vec<PathBuf>,
     pub admin_command_denylist: Vec<String>,
     pub mcp_routes: HashMap<(String, String), McpRoute>,
     pub agent_session_id: Option<String>,
@@ -78,6 +80,10 @@ pub enum SubagentModel {
 }
 
 impl ExecContext {
+    pub fn workspace_paths(&self) -> &[PathBuf] {
+        &self.workspace_paths
+    }
+
     fn subagent_override(&self, kind: &SubagentKind) -> Option<&SubagentModel> {
         self.subagent_overrides
             .iter()
@@ -491,6 +497,7 @@ mod subagent_model_tests {
             allow_subagents: true,
             subagents_disabled: false,
             terminals_folder: String::new(),
+            workspace_paths: Vec::new(),
             admin_command_denylist: Vec::new(),
             mcp_routes: HashMap::new(),
             agent_session_id: None,

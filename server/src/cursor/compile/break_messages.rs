@@ -23,6 +23,26 @@ pub(crate) enum RuntimeAction {
     UserMessage(pb::UserMessageAction),
 }
 
+pub(super) fn extract_user_action_context(
+    action: &pb::UserMessageAction,
+    user: &pb::UserMessage,
+) -> String {
+    let mut context = action
+        .prepend_user_messages
+        .iter()
+        .map(|message| message.text.trim())
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    context.extend(
+        user.subagent_system_reminder
+            .iter()
+            .filter(|text| !text.is_empty())
+            .cloned(),
+    );
+    context.join("\n\n")
+}
+
 pub(crate) async fn compile_user_message_action(
     action: &pb::UserMessageAction,
     current_mode: i32,
@@ -43,26 +63,14 @@ pub(crate) async fn compile_user_message_action(
     } else {
         user.mode
     };
-    let mut action_context = action
-        .prepend_user_messages
-        .iter()
-        .map(|message| message.text.trim())
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    action_context.extend(
-        user.subagent_system_reminder
-            .iter()
-            .filter(|text| !text.is_empty())
-            .cloned(),
-    );
+    let action_context = extract_user_action_context(action, user);
     let empty_context = pb::RequestContext::default();
     compile(
         format!("user-message:{}", user.message_id),
         super::run::mode_from_proto(mode)?,
         user,
         action.request_context.as_ref().unwrap_or(&empty_context),
-        &action_context.join("\\n\\n"),
+        &action_context,
         compiler,
         blobs,
     )
@@ -391,5 +399,103 @@ impl Time {
             timestamp: format!("{} ({utc})", now.format("%A, %b %-d, %Y, %-I:%M %p")),
             today: now.format("%A %b %-d,\n%Y").to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::{
+        cursor::{
+            prompting::PromptAssets,
+            services::observability::CursorTraceService,
+            transport::{OutputHub, TransportHandle},
+        },
+        model::ContentPart,
+        store::Store,
+    };
+
+    #[test]
+    fn extract_user_action_context_joins_segments_with_real_double_newlines() {
+        let user = pb::UserMessage {
+            text: "hello".into(),
+            message_id: "msg-1".into(),
+            mode: pb::AgentMode::Agent as i32,
+            subagent_system_reminder: Some("reminder text".into()),
+            ..Default::default()
+        };
+        let action = pb::UserMessageAction {
+            user_message: Some(user.clone()),
+            prepend_user_messages: vec![
+                pb::UserMessage {
+                    text: "  first context  ".into(),
+                    ..Default::default()
+                },
+                pb::UserMessage {
+                    text: "   ".into(),
+                    ..Default::default()
+                },
+                pb::UserMessage {
+                    text: "second context".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let context = extract_user_action_context(&action, &user);
+
+        assert_eq!(context, "first context\n\nsecond context\n\nreminder text");
+        assert!(!context.contains("\\n\\n"));
+    }
+
+    #[tokio::test]
+    async fn compile_user_message_action_emits_real_double_newlines() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let trace = CursorTraceService::new(store.clone()).recorder("req-1");
+        let (tx, _rx) = mpsc::channel(4);
+        let handle =
+            TransportHandle::new("req-1".into(), tx, Arc::new(OutputHub::default()), trace);
+        let blobs = BlobSynchronizer::new("req-1".into(), store, handle);
+        let compiler = PromptCompiler::new(PromptAssets::embedded().unwrap());
+        let user = pb::UserMessage {
+            text: "implement feature".into(),
+            message_id: "msg-2".into(),
+            mode: pb::AgentMode::Agent as i32,
+            subagent_system_reminder: Some("subagent reminder".into()),
+            ..Default::default()
+        };
+        let action = pb::UserMessageAction {
+            user_message: Some(user),
+            prepend_user_messages: vec![pb::UserMessage {
+                text: "prepended context".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let compiled =
+            compile_user_message_action(&action, pb::AgentMode::Agent as i32, &compiler, &blobs)
+                .await
+                .unwrap();
+
+        let MessageContent::Parts { parts } = compiled.content else {
+            panic!("expected parts content");
+        };
+        let ContentPart::Text { text } = &parts[0] else {
+            panic!("expected text part");
+        };
+        assert!(
+            text.contains("prepended context\n\nsubagent reminder"),
+            "missing real double newline in compiled runtime message: {text}"
+        );
+        assert!(
+            !text.contains("prepended context\\n\\nsubagent reminder"),
+            "unexpected literal escaped newlines in compiled runtime message: {text}"
+        );
     }
 }

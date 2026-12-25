@@ -14,7 +14,7 @@ use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 use crate::{
     diagnostics::{event::DiagnosticContext, redact::Redactor},
     model::{resolve_request_url, ModelType},
-    store::{now_ms, Store},
+    store::{now_ms, Store, LLM_CALL_STATUS_ERROR},
 };
 
 use super::cursor_state::{collect_cursor_state_evidence, CursorStateEvidence};
@@ -562,9 +562,10 @@ async fn collect_llm_calls(
     } else {
         sqlx::query(&format!(
             "SELECT {LLM_CALL_COLUMNS} FROM llm_calls \
-             WHERE status = 'failed' AND created_at_ms >= ? \
+             WHERE status = ? AND created_at_ms >= ? \
              ORDER BY created_at_ms DESC LIMIT ?"
         ))
+        .bind(LLM_CALL_STATUS_ERROR)
         .bind(now_ms() - RUN_LOOKBACK_MS)
         .bind(EVIDENCE_LIMIT as i64)
         .fetch_all(&mut *connection)
@@ -715,7 +716,7 @@ mod tests {
                 detailed, reasoning_effort, fast)
              VALUES ('llm-1', 'run-1', 'conv-1', 2, 'model-1', 'openai', 'https://api.example.test',
                 'chat', 'https://api.example.test/v1/chat/completions', 'test-model', 'Test Model',
-                'failed', 'stop', 1763000000000, 1763000000100, 1763000002000, 3, 120, 150, 1900,
+                'error', 'stop', 1763000000000, 1763000000100, 1763000002000, 3, 120, 150, 1900,
                 100, 20, 120, 5, 1, 1024, 4096, 42, 429, 'provider', 'upstream rejected sk-SENTINEL',
                 1, 'high', 1)",
             "INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count)
@@ -894,6 +895,50 @@ mod tests {
         .execute(&mut connection)
         .await;
         assert!(write.is_err(), "diagnostics connection must not write");
+    }
+
+    #[tokio::test]
+    async fn collect_database_evidence_returns_error_llm_calls_without_run_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cursor-byok.db");
+        let store = Store::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let now = now_ms();
+
+        for (call_id, status, error_message) in [
+            ("llm-ok", "completed", None),
+            ("llm-err", LLM_CALL_STATUS_ERROR, Some("provider 502")),
+        ] {
+            sqlx::query(
+                "INSERT INTO llm_calls(call_id, run_id, conversation_id, provider_call_index,
+                    provider_type, provider_url, request_type, request_url, model_id, display_name,
+                    status, created_at_ms, message_count, tool_count, response_bytes,
+                    stream_event_count, http_status, error_kind, error_message, detailed, fast)
+                 VALUES (?, 'non-run', 'conv-non-run', 0, 'openai', 'https://api.example.test',
+                    'chat', 'https://api.example.test/v1/chat/completions', 'test-model', 'Test Model',
+                    ?, ?, 1, 0, 0, 0, 502, 'provider', ?, 0, 0)",
+            )
+            .bind(call_id)
+            .bind(status)
+            .bind(now)
+            .bind(error_message)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let context = DiagnosticContext::new("sync", "sync_model_cache");
+        let state_db = temp.path().join("state.vscdb");
+        let evidence = collect_database_evidence(&store, &context, &state_db).await;
+
+        assert!(evidence.cursor_byok.run.is_none());
+        assert_eq!(evidence.cursor_byok.llm_calls.len(), 1);
+        assert_eq!(evidence.cursor_byok.llm_calls[0]["callId"], "llm-err");
+        assert_eq!(
+            evidence.cursor_byok.llm_calls[0]["status"],
+            LLM_CALL_STATUS_ERROR
+        );
     }
 
     #[test]

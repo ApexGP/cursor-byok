@@ -37,6 +37,11 @@ pub(crate) fn cursor_state_db_path() -> Result<std::path::PathBuf> {
     account::state_db_path()
 }
 
+/// Returns the installed Cursor version, if available, for diagnostic evidence.
+pub(crate) async fn cursor_version() -> Result<Option<String>> {
+    process::cursor_version().await
+}
+
 pub(crate) const LOCAL_CURSOR_SUBJECT: &str = account::SUBJECT;
 
 pub(crate) fn request_uses_local_cursor_token(headers: &axum::http::HeaderMap) -> bool {
@@ -114,10 +119,19 @@ struct Inner {
 
 impl CursorHarness {
     pub fn new(store: Store) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::with_ca(store, CaManager::managed()?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ca_dir(store: Store, ca_dir: std::path::PathBuf) -> Self {
+        Self::with_ca(store, CaManager::at(ca_dir))
+    }
+
+    fn with_ca(store: Store, ca: CaManager) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 store,
-                ca: CaManager::managed()?,
+                ca,
                 ca_initialization: Mutex::new(()),
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
@@ -126,7 +140,7 @@ impl CursorHarness {
                 cursor_control: Mutex::new(()),
                 cursor_retry_at: Mutex::new(None),
             }),
-        })
+        }
     }
 
     pub fn set_backend_addr(&self, addr: SocketAddr) {

@@ -2,11 +2,15 @@
 use std::{env, path::PathBuf};
 
 fn main() {
-    // `app.rs` captures these at compile time with `option_env!`. Cargo does
-    // not track arbitrary env reads, so declare them to force a rebuild when
-    // the release workflow changes the diagnostics configuration.
+    // `app.rs` captures this at compile time with `option_env!`. Cargo does
+    // not track arbitrary env reads, so declare it to force a rebuild when
+    // the release workflow changes the diagnostics upload URL.
     println!("cargo:rerun-if-env-changed=CURSOR_DIAGNOSTICS_UPLOAD_URL");
-    println!("cargo:rerun-if-env-changed=CURSOR_DIAGNOSTICS_GITHUB_REPOSITORY");
+    // Embedded SQL migrations and prompt assets are read by proc-macros
+    // (`sqlx::migrate!` and `include_dir!`), so watch their directories to
+    // trigger rebuilds when files are added or modified.
+    println!("cargo:rerun-if-changed=migrations");
+    println!("cargo:rerun-if-changed=prompt/cursor");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let proto_dir = manifest.join("../protocols/cursor");
     let protos = [proto_dir.join("agent_v1.proto")];

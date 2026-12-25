@@ -10,10 +10,6 @@ pub enum Error {
     SourceNotDirectory(PathBuf),
     #[error("source path escapes the allowed root: {0}")]
     UnsafePath(PathBuf),
-    #[error("unsupported repository URL: {0}")]
-    UnsupportedUrl(String),
-    #[error("git operation failed: {0}")]
-    Git(String),
     #[error("model asset error: {0}")]
     ModelAsset(String),
     #[error("model inference error: {0}")]

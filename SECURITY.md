@@ -117,11 +117,11 @@ be uploaded or attached automatically.
 
 ### Updates and releases
 
-Updates are delivered through release manifests. Tauri `latest.json` and the
-Windows portable manifest carry signatures; the legacy `update.json` carries
-SHA-256 checksums. Mixing the three formats can serve the wrong asset. Releases
-are owner-gated and must use the repository's release workflow. Do not add an
-unsigned or unpinned update path.
+Updates are delivered through two signed release manifests: Tauri `latest.json`
+(macOS/Linux) and Windows portable `portable-latest.json` (paired with the
+signed `cursor-byok-<version>-windows-amd64.zip` archive). Mixing the two
+manifests can serve the wrong asset. Releases are owner-gated and must use the
+repository's release workflow. Do not add an unsigned or unpinned update path.
 
 ## Security review triggers
 

@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 
-use regex::Regex;
-
-use crate::Chunk;
+use crate::{index::SymbolIndex, Chunk};
 
 pub fn is_symbol_query(query: &str) -> bool {
     let value = query.trim();
@@ -21,6 +19,7 @@ pub fn is_symbol_query(query: &str) -> bool {
 pub fn rerank(
     scores: HashMap<usize, f32>,
     chunks: &[Chunk],
+    symbols: &SymbolIndex,
     query: &str,
     top_k: usize,
 ) -> Vec<(usize, f32)> {
@@ -51,15 +50,10 @@ pub fn rerank(
     }
 
     if is_symbol_query(query) {
-        let symbol = query
-            .rsplit([':', '.', '>'])
-            .find(|part| !part.is_empty())
-            .unwrap_or(query)
-            .trim();
-        let pattern = Regex::new(&format!(r"(?m)(?:^|\s)(?:class|def|fn|func|function|struct|enum|trait|interface|type|record|module|namespace|protocol)\s+{}(?:\s|[<({{:\[;]|$)", regex::escape(symbol))).ok();
-        if let Some(pattern) = pattern {
+        let definition_chunks = symbols.definition_chunks(query);
+        if !definition_chunks.is_empty() {
             for (&index, score) in &mut scores {
-                if pattern.is_match(&chunks[index].content) {
+                if definition_chunks.contains(&index) {
                     *score += max * 3.0;
                 }
             }
@@ -132,12 +126,107 @@ pub(super) fn path_penalty(path: &str) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        cache::{load_runtime, load_snapshot, save_runtime, save_snapshot},
+        config::INDEX_FORMAT_VERSION,
+        index::{extract_definitions, lexical_document, IndexSnapshot, IndexedFile, LoadedIndex},
+        source::FileStamp,
+        ContentType,
+    };
+
     use super::*;
+
+    fn persisted_fixture() -> IndexSnapshot {
+        let caller_chunk = Chunk {
+            file_path: "src/caller.rs".into(),
+            start_line: 1,
+            end_line: 3,
+            language: Some("rust".into()),
+            content: "pub fn run() {\n    TokenVerifier::verify();\n}\n".into(),
+        };
+        let definition_chunk = Chunk {
+            file_path: "src/verifier.rs".into(),
+            start_line: 1,
+            end_line: 3,
+            language: Some("rust".into()),
+            content: "pub struct TokenVerifier {\n    key: String,\n}\n".into(),
+        };
+        IndexSnapshot {
+            format_version: INDEX_FORMAT_VERSION,
+            source_identity: "fixture".into(),
+            model_id: "test-model".into(),
+            dimensions: 2,
+            desired_chunk_bytes: 256,
+            content: vec![ContentType::Code],
+            files: vec![
+                IndexedFile {
+                    path: "src/caller.rs".into(),
+                    stamp: FileStamp {
+                        modified_ns: 1,
+                        size: 40,
+                    },
+                    content_type: ContentType::Code,
+                    definitions: extract_definitions(std::slice::from_ref(&caller_chunk)),
+                    lexical_documents: vec![lexical_document(&caller_chunk.content)],
+                    chunks: vec![caller_chunk],
+                    vectors: vec![127, 0],
+                },
+                IndexedFile {
+                    path: "src/verifier.rs".into(),
+                    stamp: FileStamp {
+                        modified_ns: 1,
+                        size: 40,
+                    },
+                    content_type: ContentType::Code,
+                    definitions: extract_definitions(std::slice::from_ref(&definition_chunk)),
+                    lexical_documents: vec![lexical_document(&definition_chunk.content)],
+                    chunks: vec![definition_chunk],
+                    vectors: vec![127, 0],
+                },
+            ],
+        }
+    }
 
     #[test]
     fn recognizes_symbols_and_penalizes_tests() {
         assert!(is_symbol_query("SearchEngine"));
         assert!(!is_symbol_query("find the search engine"));
         assert!(path_penalty("tests/search_test.rs") < path_penalty("src/search.rs"));
+    }
+
+    #[test]
+    fn disk_loaded_runtime_index_preserves_symbol_definition_boost() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_path = dir.path().join("runtime.bin");
+        let snapshot_path = dir.path().join("snapshot.bin");
+        let snapshot = persisted_fixture();
+        save_snapshot(&snapshot_path, &snapshot).unwrap();
+        let runtime = LoadedIndex::from_snapshot(snapshot).unwrap();
+        save_runtime(&runtime_path, &runtime).unwrap();
+
+        for loaded in [
+            load_runtime(&runtime_path).unwrap().unwrap(),
+            LoadedIndex::from_snapshot(load_snapshot(&snapshot_path).unwrap().unwrap()).unwrap(),
+        ] {
+            // Confirm chunk source text is empty after disk reload (#[serde(skip, default)]).
+            assert!(loaded.chunks.iter().all(|chunk| chunk.content.is_empty()));
+
+            // Give the non-definition caller chunk a higher base score than the definition chunk.
+            let scores = HashMap::from([(0, 1.0_f32), (1, 0.8_f32)]);
+            let ranked = rerank(scores, &loaded.chunks, &loaded.lexical, "TokenVerifier", 2);
+
+            assert_eq!(ranked.len(), 2);
+            assert_eq!(
+                loaded.chunks[ranked[0].0].file_path, "src/verifier.rs",
+                "definition chunk must outrank reference chunk after disk reload"
+            );
+            assert_eq!(loaded.chunks[ranked[1].0].file_path, "src/caller.rs");
+            assert!(
+                ranked[0].1 > ranked[1].1 + 2.5,
+                "definition boost must be applied (got def={}, ref={})",
+                ranked[0].1,
+                ranked[1].1
+            );
+        }
     }
 }

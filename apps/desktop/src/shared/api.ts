@@ -273,6 +273,19 @@ const packagedDesktop = "__TAURI_INTERNALS__" in window
   || window.location.hostname === "tauri.localhost";
 const API_ROOT = "/__byok-api__/api";
 
+function parseExternalHttpUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(t("仅支持打开 HTTP 或 HTTPS 链接"));
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(t("仅支持打开 HTTP 或 HTTPS 链接"));
+  }
+  return parsed.toString();
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -324,10 +337,10 @@ export const api = {
   },
   cursorHarness: () => request<CursorHarnessStatus>("/harness/cursor/status"),
   initializeCursorCa: () => request<CursorHarnessStatus>("/harness/cursor/ca/initialize", { method: "POST" }),
-  openCursorCaInstallTerminal: async (command: string) => {
+  openCursorCaInstallTerminal: async () => {
     if (!packagedDesktop) throw new Error(t("请在桌面应用中打开终端安装 CA"));
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("open_terminal_with_command", { command });
+    await invoke("open_ca_install_terminal");
   },
   copyCursorText: async (text: string) => {
     if (!packagedDesktop) throw new Error(t("请在桌面应用中复制到系统剪贴板"));
@@ -341,9 +354,17 @@ export const api = {
   openCallDetails: async (id: string) => {
     const url = new URL(window.location.href);
     url.hash = `/calls/${encodeURIComponent(id)}`;
-    await request<void>("/desktop/open-external-url", { method: "POST", body: JSON.stringify({ url: url.toString() }) });
+    await api.openExternalUrl(url.toString());
   },
-  openExternalUrl: (url: string) => request<void>("/desktop/open-external-url", { method: "POST", body: JSON.stringify({ url }) }),
+  openExternalUrl: async (url: string) => {
+    const normalized = parseExternalHttpUrl(url);
+    if (packagedDesktop) {
+      const { openUrl } = await import("@tauri-apps/plugin-opener");
+      await openUrl(normalized);
+      return;
+    }
+    window.open(normalized, "_blank", "noopener,noreferrer");
+  },
   observability: () => request<{ detailed: boolean }>("/settings/observability"),
   setObservability: (detailed: boolean) => request<{ detailed: boolean }>("/settings/observability", { method: "PUT", body: JSON.stringify({ detailed }) }),
   ports: () => request<PortSettings>("/settings/ports"),

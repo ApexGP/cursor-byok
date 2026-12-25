@@ -114,9 +114,11 @@ async function dismiss(reportId: string) {
 
 export function reportRendererError(input: FrontendDiagnosticError) {
   if (isIgnorableRendererError(input.message)) return;
-  void reportFrontendError(input).catch(() => {
-    // Reporting must never make the renderer error worse.
-  });
+  void reportFrontendError(input)
+    .then(() => refresh())
+    .catch(() => {
+      // Reporting must never make the renderer error worse.
+    });
 }
 
 export const diagnosticsStore = {

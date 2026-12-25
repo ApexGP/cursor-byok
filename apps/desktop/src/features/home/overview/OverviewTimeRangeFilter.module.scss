@@ -85,7 +85,7 @@
     height: 26px;
     padding: 0 10px;
     color: var(--vscode-descriptionForeground);
-    background: var(--vscode-button-secondaryBackground, var(--vscode-sideBar-background));
+    background: var(--vscode-button-secondaryBackground);
     border: 1px solid var(--vscode-sideBar-border);
     border-radius: 4px;
     font-size: type.$font-size-xs;

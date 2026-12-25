@@ -52,6 +52,7 @@ fn exec_context() -> ExecContext {
         subagent_models: Default::default(),
         subagent_model_choices: Default::default(),
         terminals_folder: "/tmp/terminals".into(),
+        workspace_paths: Vec::new(),
         admin_command_denylist: Vec::new(),
         allow_subagents: true,
         subagents_disabled: false,
@@ -1875,6 +1876,163 @@ async fn malformed_mcp_arguments_become_tool_errors_in_a_transport_run() {
 
     let error = error.expect("completed MCP tool error");
     assert!(error.contains("missing toolName"), "{error}");
+    assert_eq!(provider.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn semble_search_enforces_request_context_workspace_boundaries_in_a_transport_run() {
+    let parent = tempfile::tempdir().unwrap();
+    let workspace = parent.path().join("workspace");
+    let nested = workspace.join("packages/app");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let traversal = nested.join("../../../outside");
+
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "ignored".into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: "call-outside".into(),
+            name: "SembleSearch".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: json!({
+                "query": "secret",
+                "repo": outside.to_string_lossy(),
+            })
+            .to_string(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::ToolCallStart {
+            index: 1,
+            call_id: "call-traversal".into(),
+            name: "SembleSearch".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 1,
+            delta: json!({
+                "query": "secret",
+                "repo": traversal.to_string_lossy(),
+            })
+            .to_string(),
+        },
+        ModelEvent::ToolCallEnd { index: 1 },
+        ModelEvent::ToolCallStart {
+            index: 2,
+            call_id: "call-inside".into(),
+            name: "SembleSearch".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 2,
+            delta: json!({
+                "query": "auth",
+                "repo": nested.to_string_lossy(),
+                "top_k": 0,
+            })
+            .to_string(),
+        },
+        ModelEvent::ToolCallEnd { index: 2 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    provider.push(text_round());
+
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry
+        .get_or_create("semble-workspace-boundary")
+        .await
+        .unwrap();
+    let mut output = handle.subscribe();
+    let context = pb::RequestContext {
+        env: Some(pb::RequestContextEnv {
+            workspace_paths: vec![format!("  {}  ", workspace.display()), "   ".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run_with_context(context)),
+        })
+        .await
+        .unwrap();
+
+    let mut seqno = 1;
+    let mut errors = std::collections::HashMap::<String, String>::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            break;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                handle
+                    .command(TransportCommand::Append {
+                        seqno,
+                        message: Box::new(kv_ack(kv.id)),
+                    })
+                    .await
+                    .unwrap();
+                seqno += 1;
+            }
+            Some(pb::agent_server_message::Message::InteractionUpdate(update)) => {
+                if let Some(pb::interaction_update::Message::ToolCallCompleted(completed)) =
+                    update.message
+                {
+                    let Some(pb::tool_call::Tool::McpToolCall(call)) =
+                        completed.tool_call.expect("completed ToolCall").tool
+                    else {
+                        panic!("expected McpToolCall")
+                    };
+                    let call_id = call.args.expect("MCP args").tool_call_id;
+                    let result = call.result.expect("MCP result");
+                    let Some(pb::mcp_tool_result::Result::Error(result)) = result.result else {
+                        panic!("expected MCP error result for {call_id}")
+                    };
+                    errors.insert(call_id, result.error);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(errors.len(), 3);
+    assert!(
+        errors["call-outside"].contains("escapes the allowed root"),
+        "{}",
+        errors["call-outside"]
+    );
+    assert!(
+        errors["call-traversal"].contains("escapes the allowed root"),
+        "{}",
+        errors["call-traversal"]
+    );
+    assert!(
+        errors["call-inside"].contains("top_k must be between 1 and 100"),
+        "in-workspace repo must pass boundary validation before query checks: {}",
+        errors["call-inside"]
+    );
     assert_eq!(provider.requests().len(), 2);
 }
 

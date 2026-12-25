@@ -231,14 +231,6 @@ export function installDemoApi() {
     }
     if (path === "/settings/desktop" && method === "GET") return json({ silent_start: false, show_dock_icon: true });
     if (path === "/settings/desktop") return json(body);
-    if (path === "/desktop/open-external-url") {
-      const target = (body as { url?: string } | null)?.url;
-      if (target) {
-        const next = new URL(target, window.location.href);
-        if (next.origin === window.location.origin && next.hash) window.location.hash = next.hash;
-      }
-      return empty();
-    }
     if (path.endsWith("/dismissals")) return empty();
 
     return json({ message: `Unhandled demo endpoint: ${method} ${path}` }, 404);

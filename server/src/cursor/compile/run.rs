@@ -1,5 +1,5 @@
 //! Compiles an AgentRunRequest into a PreparedRun.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use uuid::Uuid;
 
@@ -513,24 +513,12 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
                     background_completion: false,
                 });
             }
-            let mut context = action
-                .prepend_user_messages
-                .iter()
-                .map(|message| message.text.trim())
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            context.extend(
-                user.subagent_system_reminder
-                    .iter()
-                    .filter(|text| !text.is_empty())
-                    .cloned(),
-            );
+            let action_context = break_messages::extract_user_action_context(action, user);
             let input_id = format!("cursor:user:{}", user.message_id);
             Ok(ActionProjection {
                 mode,
                 turn_user: Some(user.clone()),
-                action_context: context.join("\n\n"),
+                action_context,
                 event_id: None,
                 input_id: Some(input_id),
                 starts_turn: true,
@@ -685,6 +673,18 @@ fn exec_context(
             .as_ref()
             .map(|env| env.terminals_folder.clone())
             .unwrap_or_default(),
+        workspace_paths: request_context
+            .env
+            .as_ref()
+            .map(|env| {
+                env.workspace_paths
+                    .iter()
+                    .map(|path| path.trim())
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
         mcp_routes: context::meta_mcp_routes(request_context)?,
         agent_session_id: request.agent_session_id.clone(),
@@ -812,5 +812,43 @@ mod tests {
 
         assert_eq!(child.context_window_tokens, Some(256_000));
         assert_eq!(child.reasoning.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn exec_context_populates_trimmed_workspace_paths_from_request_context() {
+        let request = pb::AgentRunRequest::default();
+        let request_context = pb::RequestContext {
+            env: Some(pb::RequestContextEnv {
+                workspace_paths: vec![
+                    "  /workspace/primary  ".into(),
+                    "   ".into(),
+                    "".into(),
+                    "/workspace/secondary".into(),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let model = ModelSpec::new("test-model");
+        let exec = exec_context(
+            &request,
+            &request_context,
+            &ConversationId::new("conv-1"),
+            &model,
+            SubagentModelRegistry::default(),
+            SubagentModelChoices::default(),
+            false,
+            &[],
+            GoalHandle::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            exec.workspace_paths(),
+            &[
+                PathBuf::from("/workspace/primary"),
+                PathBuf::from("/workspace/secondary"),
+            ]
+        );
     }
 }

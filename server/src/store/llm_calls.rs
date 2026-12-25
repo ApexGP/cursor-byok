@@ -8,6 +8,11 @@ use crate::{
 
 use super::{now_ms, Store};
 
+pub(crate) const LLM_CALL_STATUS_RUNNING: &str = "running";
+pub(crate) const LLM_CALL_STATUS_COMPLETED: &str = "completed";
+pub(crate) const LLM_CALL_STATUS_ERROR: &str = "error";
+pub(crate) const LLM_CALL_STATUS_CANCELLED: &str = "cancelled";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextUsageAnchor {
     pub(crate) context_input_tokens: u64,

@@ -19,7 +19,10 @@ mod writer;
 
 pub use cas::*;
 pub(crate) use cursor_traces::BufferedCursorTraceChunk;
-pub(crate) use llm_calls::{BufferedLlmChunk, ContextUsageAnchor};
+pub(crate) use llm_calls::{
+    BufferedLlmChunk, ContextUsageAnchor, LLM_CALL_STATUS_CANCELLED, LLM_CALL_STATUS_COMPLETED,
+    LLM_CALL_STATUS_ERROR, LLM_CALL_STATUS_RUNNING,
+};
 pub use runs::*;
 pub use settings::*;
 pub(crate) use sqlite::now_ms;

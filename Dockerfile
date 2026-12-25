@@ -6,7 +6,6 @@ COPY apps/desktop/package.json apps/desktop/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY apps/desktop/index.html apps/desktop/tsconfig.json apps/desktop/tsconfig.node.json apps/desktop/vite.config.ts ./
 COPY apps/desktop/plugins/ plugins/
-COPY apps/desktop/public/ public/
 COPY apps/desktop/src/ src/
 RUN npm run build
 
@@ -14,6 +13,9 @@ FROM rust:1-bookworm AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY server/ server/
+COPY crates/semble-core/ crates/semble-core/
+COPY support/benchmarks/semble/Cargo.toml support/benchmarks/semble/Cargo.toml
+COPY support/benchmarks/semble/src/ support/benchmarks/semble/src/
 COPY apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/Cargo.toml
 COPY apps/desktop/src-tauri/build.rs apps/desktop/src-tauri/build.rs
 COPY apps/desktop/src-tauri/src/ apps/desktop/src-tauri/src/

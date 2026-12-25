@@ -421,6 +421,7 @@ impl RunEngine {
                 match cycle {
                     Ok(cycle) => break 'attempt cycle,
                     Err(cycle_failure) => {
+                        cycle_cancellation.cancel();
                         if let Some(cycle_usage) = cycle_failure.usage {
                             update_context_usage_anchor(
                                 &mut context_usage_anchor,
@@ -1123,5 +1124,83 @@ fn failure_message(failure: &RunFailure) -> String {
         | RunFailure::Provider(message)
         | RunFailure::Store(message)
         | RunFailure::Client(message) => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{
+        model::{ConversationId, ModelInvocation, ModelSpec, PromptSpec, RunId, RunKind},
+        provider::{FinishReason, ModelEvent, ProviderStream},
+        run::channel,
+    };
+
+    struct CountingProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Provider for CountingProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(tokio_stream::iter(vec![
+                Ok(ModelEvent::Start {
+                    model_call_id: "call-1".into(),
+                }),
+                Ok(ModelEvent::TextStart),
+                Ok(ModelEvent::TextDelta("hello".into())),
+                Ok(ModelEvent::TextEnd),
+                Ok(ModelEvent::Done(FinishReason::Stop)),
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_during_stream_does_not_retry_provider() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let conversation_id = ConversationId::new("conv-disconnect");
+        let base_checkpoint_id = store.ensure_conversation(&conversation_id).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = RunEngine::new(
+            store,
+            Arc::new(CountingProvider {
+                calls: calls.clone(),
+            }),
+        );
+        let run_id = RunId::new("run-disconnect");
+        let prepared = PreparedRun {
+            run_id: run_id.clone(),
+            cursor_request_id: None,
+            conversation_id,
+            kind: RunKind::Root,
+            model: ModelSpec::new("test-model"),
+            prompt: PromptSpec {
+                instructions: String::new(),
+                tools: Vec::new(),
+            },
+            initial_messages: Vec::new(),
+            action: RunAction::Start,
+            base_checkpoint_id,
+        };
+        let (port, session, handle) = channel(run_id, 1);
+        drop(session);
+
+        let outcome = engine.run(prepared, port, handle.cancellation()).await;
+
+        assert!(
+            matches!(outcome, RunOutcome::Failed(RunFailure::Client(_))),
+            "expected non-retryable client failure, got {outcome:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "provider must not be retried after client event channel closes"
+        );
     }
 }

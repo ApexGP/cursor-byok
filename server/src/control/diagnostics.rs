@@ -81,7 +81,7 @@ pub async fn create_issue(
     let config = hub.config();
     ensure_upload_configured(config)?;
     let report = build_report(hub, &report_id).await?;
-    let link = build_upload_and_link(config, &report, &report.logs).await?;
+    let link = build_upload_and_link(service.clients(), config, &report, &report.logs).await?;
     let draft = render_issue(&report, Some(&link), &config.github_repository)?;
     let url = issue_url(&config.github_repository, &draft);
     // The renderer drops the row optimistically; hiding it here keeps the 10s

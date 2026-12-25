@@ -20,6 +20,7 @@ use crate::{
         redact::Redactor,
         store::DiagnosticsHub,
     },
+    store::{Store, LLM_CALL_STATUS_ERROR},
     Error, Result,
 };
 
@@ -65,7 +66,29 @@ pub async fn build_report(hub: &DiagnosticsHub, report_id: &str) -> Result<Diagn
         .ok()
         .map(|dir| dir.join("logs"));
     let state_db = crate::local_app::cursor_state_db_path().unwrap_or_default();
-    build_report_inner(hub, report_id, log_dir.as_deref(), &state_db).await
+    let cursor_version = detect_cursor_version(hub.database_store()).await;
+    build_report_inner(
+        hub,
+        report_id,
+        log_dir.as_deref(),
+        &state_db,
+        cursor_version.as_deref(),
+    )
+    .await
+}
+
+async fn detect_cursor_version(store: &Store) -> Option<String> {
+    let detected = crate::local_app::cursor_version().await.ok().flatten();
+    let stored = store.cursor_version().await.ok().flatten();
+    resolve_cursor_version(detected, stored)
+}
+
+fn resolve_cursor_version(detected: Option<String>, stored: Option<String>) -> Option<String> {
+    detected
+        .into_iter()
+        .chain(stored)
+        .map(|version| version.trim().to_owned())
+        .find(|version| !version.is_empty())
 }
 
 #[cfg(test)]
@@ -74,8 +97,9 @@ async fn build_report_with_sources(
     report_id: &str,
     log_dir: &Path,
     state_db: &Path,
+    cursor_version: Option<&str>,
 ) -> Result<DiagnosticReport> {
-    build_report_inner(hub, report_id, Some(log_dir), state_db).await
+    build_report_inner(hub, report_id, Some(log_dir), state_db, cursor_version).await
 }
 
 async fn build_report_inner(
@@ -83,13 +107,14 @@ async fn build_report_inner(
     report_id: &str,
     log_dir: Option<&Path>,
     state_db: &Path,
+    cursor_version: Option<&str>,
 ) -> Result<DiagnosticReport> {
     let event = hub
         .event(report_id)
         .await
         .ok_or_else(|| Error::Store(format!("diagnostic report not found: {report_id}")))?;
     let config = hub.config();
-    let app = collect_base_evidence(&config.app_version);
+    let app = collect_base_evidence(&config.app_version, cursor_version);
     let logs = match log_dir {
         Some(dir) => {
             collect_log_tail(
@@ -140,7 +165,7 @@ fn hydrate_run_context(context: &mut DiagnosticContext, llm_calls: &[Value]) {
         .iter()
         .rev()
         .find(|call| {
-            call.get("status").and_then(Value::as_str) == Some("error")
+            call.get("status").and_then(Value::as_str) == Some(LLM_CALL_STATUS_ERROR)
                 || call
                     .get("httpStatus")
                     .and_then(Value::as_u64)
@@ -751,15 +776,17 @@ mod tests {
         let report_id = hub.reports().await[0].report_id.clone();
 
         let state_db = temp.path().join("missing-state.vscdb");
-        let report = build_report_with_sources(&hub, &report_id, &logs_dir, &state_db)
-            .await
-            .unwrap();
+        let report =
+            build_report_with_sources(&hub, &report_id, &logs_dir, &state_db, Some("3.31.15"))
+                .await
+                .unwrap();
 
         assert_eq!(report.schema_version, 1);
         assert_eq!(report.report_id, report_id);
         assert_eq!(report.error_code, "CB-SYNC-001");
         assert_eq!(report.severity, Severity::Error);
         assert_eq!(report.app.app_version, "9.9.9");
+        assert_eq!(report.app.cursor_version.as_deref(), Some("3.31.15"));
         assert_eq!(report.context.area, "sync");
         assert_eq!(report.logs.error, None);
         assert!(report
@@ -909,5 +936,22 @@ mod tests {
         assert_eq!(context.model_hash.as_deref(), Some("hash-err"));
         assert_eq!(context.provider_type.as_deref(), Some("openai-responses"));
         assert_eq!(context.http_status, Some(500));
+    }
+
+    #[test]
+    fn resolve_cursor_version_prefers_detected_and_falls_back_to_stored() {
+        assert_eq!(
+            resolve_cursor_version(Some("3.31.15".into()), Some("3.26.13".into())).as_deref(),
+            Some("3.31.15")
+        );
+        assert_eq!(
+            resolve_cursor_version(None, Some("3.26.13".into())).as_deref(),
+            Some("3.26.13")
+        );
+        assert_eq!(
+            resolve_cursor_version(Some("  ".into()), Some("3.26.13".into())).as_deref(),
+            Some("3.26.13")
+        );
+        assert_eq!(resolve_cursor_version(None, None), None);
     }
 }

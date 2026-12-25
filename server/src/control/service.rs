@@ -24,7 +24,7 @@ use crate::{
     provider::{is_valid_response_event, ModelEvent, Provider},
     store::{
         CommitSettings, DesktopSettings, PortSettings, ProxySettings, ProxySettingsInput,
-        StatisticsStorage, Store, TabSettings, TokenPricingSettings,
+        StatisticsStorage, Store, TabSettings, TokenPricingSettings, LLM_CALL_STATUS_ERROR,
     },
     Error, Result,
 };
@@ -147,14 +147,23 @@ impl ControlService {
         clients: crate::network::NetworkClients,
     ) -> Result<Self> {
         let cursor_harness = CursorHarness::new(store.clone())?;
-        Ok(Self {
+        Ok(Self::with_harness(store, cursor_harness, provider, clients))
+    }
+
+    fn with_harness(
+        store: Store,
+        cursor_harness: CursorHarness,
+        provider: Arc<dyn Provider>,
+        clients: crate::network::NetworkClients,
+    ) -> Self {
+        Self {
             cursor_harness,
             store,
             provider,
             clients,
             model_tests: Arc::new(Mutex::new(BTreeMap::new())),
             diagnostics: Arc::new(std::sync::OnceLock::new()),
-        })
+        }
     }
 
     /// Attaches the process-wide diagnostics hub after construction so
@@ -165,9 +174,12 @@ impl ControlService {
         }
     }
 
-    #[allow(dead_code)] // Used by the diagnostics API surface added in a later task.
     pub(crate) fn diagnostics(&self) -> Option<&Arc<DiagnosticsHub>> {
         self.diagnostics.get()
+    }
+
+    pub(crate) fn clients(&self) -> &crate::network::NetworkClients {
+        &self.clients
     }
 
     pub fn cursor_harness(&self) -> &CursorHarness {
@@ -284,23 +296,25 @@ impl ControlService {
                 .or_insert_with(|| cancellation.clone())
                 .clone()
         };
-        let result = self.run_model_test(model_hash, cancellation).await;
-        self.model_tests
-            .lock()
-            .expect("model test registry mutex poisoned")
-            .remove(test_id);
-        result
+        let _guard = ModelTestGuard {
+            tests: self.model_tests.clone(),
+            test_id: test_id.to_owned(),
+            cancellation: cancellation.clone(),
+        };
+        self.run_model_test(model_hash, cancellation).await
     }
 
     pub fn cancel_model_test(&self, test_id: &str) {
         let cancellation = {
-            let mut tests = self
+            let tests = self
                 .model_tests
                 .lock()
                 .expect("model test registry mutex poisoned");
-            tests.entry(test_id.to_owned()).or_default().clone()
+            tests.get(test_id).cloned()
         };
-        cancellation.cancel();
+        if let Some(cancellation) = cancellation {
+            cancellation.cancel();
+        }
     }
 
     async fn run_model_test(
@@ -386,7 +400,7 @@ impl ControlService {
                 self.store
                     .finish_llm_call(
                         &call_id,
-                        "error",
+                        LLM_CALL_STATUS_ERROR,
                         None,
                         started.elapsed().as_millis().min(i64::MAX as u128) as i64,
                         Some("timeout"),
@@ -968,6 +982,21 @@ fn estimate_output_tokens(output: &str) -> u64 {
     }
 }
 
+struct ModelTestGuard {
+    tests: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
+    test_id: String,
+    cancellation: CancellationToken,
+}
+
+impl Drop for ModelTestGuard {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        if let Ok(mut tests) = self.tests.lock() {
+            tests.remove(&self.test_id);
+        }
+    }
+}
+
 fn apply_discovery_headers(
     mut request: reqwest::RequestBuilder,
     headers: &serde_json::Value,
@@ -989,4 +1018,64 @@ fn apply_discovery_headers(
         request = request.header(name, value);
     }
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderStream;
+
+    struct NoopProvider;
+
+    impl Provider for NoopProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            Box::pin(tokio_stream::empty())
+        }
+    }
+
+    async fn test_service() -> (ControlService, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let clients = crate::network::NetworkClients::new(store.clone());
+        let harness = CursorHarness::with_ca_dir(store.clone(), temp.path().join("ca"));
+        let service = ControlService::with_harness(store, harness, Arc::new(NoopProvider), clients);
+        (service, temp)
+    }
+
+    #[tokio::test]
+    async fn cancel_model_test_ignores_unknown_ids_without_growing_map() {
+        let (service, _temp) = test_service().await;
+
+        for index in 0..128 {
+            service.cancel_model_test(&format!("unknown-test-{index}"));
+        }
+
+        assert!(
+            service
+                .model_tests
+                .lock()
+                .expect("model test registry mutex poisoned")
+                .is_empty(),
+            "cancelling unknown test IDs must not insert entries into model_tests"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_model_test_cancels_active_test_entry() {
+        let (service, _temp) = test_service().await;
+        let token = CancellationToken::new();
+        service
+            .model_tests
+            .lock()
+            .expect("model test registry mutex poisoned")
+            .insert("active-test".to_owned(), token.clone());
+
+        service.cancel_model_test("active-test");
+
+        assert!(token.is_cancelled());
+    }
 }

@@ -198,7 +198,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "fafa380f56f7c14c7815632b3e98e4039ab12ef5d362daf50ae1f3767955470b",
+        "ee5480851acee1c2fbf824955feba6aa3ed11a71a8a0dbb30558562317e23bf4",
     );
     assert_mode(
         &assets,
@@ -222,7 +222,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "eadde4fba8672d409325d56d87efd8e6cbab1349c6fb345e91669e6c73ef93b1",
+        "c463753df9244e6e5d5e21545d572212151bcba7f761f94e72ff2d0bfc880fbc",
     );
     assert_mode(
         &assets,
@@ -248,7 +248,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "fafa380f56f7c14c7815632b3e98e4039ab12ef5d362daf50ae1f3767955470b",
+        "ee5480851acee1c2fbf824955feba6aa3ed11a71a8a0dbb30558562317e23bf4",
     );
     assert_mode(
         &assets,
@@ -276,7 +276,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CreateGoal",
             "UpdateGoal",
         ],
-        "e28fd372e212dc98195ad908257a833006c4fda322d347ca72121f0f389743f2",
+        "d92345a242a8016725591885f29c34d7bbc65e63b70c8401b4565c2651a1557e",
     );
     assert_mode(
         &assets,
@@ -303,7 +303,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "SembleSearch",
             "SembleFindRelated",
         ],
-        "ff181389c07950fe787a363ea6832b0ac13d69fa08b2119cad19ab4a44e9183c",
+        "7e8c57917cb65e4a08ffbf51f1a91d0dfef3113f7d83f252903eab7d6550571d",
     );
     assert_mode(
         &assets,
@@ -313,7 +313,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
     );
     assert_eq!(
         schema_digest(&assets.mode(Mode::Agent).tools),
-        "5cbf56df5f6165834d9a8226242e4a2640e4066af44955409e93dd66a8436dc1"
+        "a46301c579effbf94707cf057fedd6c6b696ab4552d15b5ebabb2b68394bad0d"
     );
     let task = assets
         .mode(Mode::Agent)

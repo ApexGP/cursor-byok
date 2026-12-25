@@ -66,7 +66,9 @@ pub(super) async fn start(
         "todowrite" | "updatecurrentstep" | "creategoal" | "updategoal" => {
             local::start(call, message_index, context)
         }
-        "semblesearch" | "semblefindrelated" => search::start(results, call, store.cloned()),
+        "semblesearch" | "semblefindrelated" => {
+            search::start(results, call, context, store.cloned())
+        }
         _ => Ok(unavailable_tool(call)),
     }
 }

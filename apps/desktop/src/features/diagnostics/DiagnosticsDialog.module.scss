@@ -19,7 +19,7 @@
   display: grid;
   gap: 3px;
   padding: 8px;
-  border: 1px solid var(--vscode-panel-border);
+  border: 1px solid var(--vscode-editorWidget-border);
   border-radius: 6px;
   background: var(--vscode-editor-background);
   color: inherit;
@@ -34,7 +34,7 @@
 
 .code {
   color: var(--vscode-errorForeground);
-  font-family: var(--vscode-editor-font-family);
+  font-family: var(--oa-code-font);
   font-size: type.$font-size-xs;
 }
 
@@ -74,11 +74,11 @@
   margin: 0;
   padding: 10px;
   overflow: auto;
-  border: 1px solid var(--vscode-panel-border);
+  border: 1px solid var(--vscode-editorWidget-border);
   border-radius: 6px;
   background: var(--vscode-textCodeBlock-background);
-  color: var(--vscode-editor-foreground);
-  font-family: var(--vscode-editor-font-family);
+  color: var(--vscode-foreground);
+  font-family: var(--oa-code-font);
   font-size: type.$font-size-xs;
   white-space: pre-wrap;
   word-break: break-word;
