@@ -1,150 +1,120 @@
-//! Integrates local Cursor account state.
-use std::path::{Path, PathBuf};
+//! Integrates local Cursor account state and exposes `LocalCursorAuth` for
+//! classifying Cursor authorization headers.
+
+use std::path::Path;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
-use sqlx::{Connection, Row, SqliteConnection};
 
-use crate::{Error, Result};
+use crate::{
+    cursor::services::auth::{
+        bearer_token, CursorAuthInspector, CursorAuthToken, LOCAL_CURSOR_SUBJECT,
+    },
+    Result,
+};
+
+use super::{
+    paths,
+    state_db::{CursorStateDb, ACCESS_TOKEN_KEY},
+};
 
 const EMAIL: &str = "cursor@ai.com";
 const SIGN_UP_TYPE: &str = "Google";
-pub(crate) const SUBJECT: &str = "cursor-local-user";
 const MEMBERSHIP_TYPE: &str = "ultra";
 const SUBSCRIPTION_STATUS: &str = "active";
 
-pub async fn inject_if_missing() -> Result<()> {
-    inject_if_missing_at(&state_db_path()?).await
+/// `CursorAuthInspector` implementation recognizing the synthetic local Cursor
+/// token injected into `state.vscdb`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalCursorAuth;
+
+impl LocalCursorAuth {
+    #[cfg(test)]
+    pub fn local_authorization_header() -> String {
+        format!("Bearer {}", local_token().unwrap())
+    }
 }
 
-pub(crate) fn state_db_path() -> Result<PathBuf> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| Error::Config("cannot resolve user home directory".into()))?;
-    match std::env::consts::OS {
-        "macos" => {
-            Ok(home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb"))
+impl CursorAuthInspector for LocalCursorAuth {
+    fn classify_authorization<'a>(&self, authorization: Option<&'a str>) -> CursorAuthToken<'a> {
+        let Some(token) = authorization.and_then(bearer_token) else {
+            return CursorAuthToken::Anonymous;
+        };
+        if is_local_cursor_token(token) {
+            CursorAuthToken::Local
+        } else {
+            CursorAuthToken::Official(token)
         }
-        "windows" => Ok(std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData/Roaming"))
-            .join("Cursor/User/globalStorage/state.vscdb")),
-        "linux" => Ok(std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("Cursor/User/globalStorage/state.vscdb")),
-        platform => Err(Error::Config(format!(
-            "Cursor account injection is unsupported on {platform}"
-        ))),
     }
 }
 
-async fn inject_if_missing_at(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true);
-    let mut connection = SqliteConnection::connect_with(&options).await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
-    )
-    .execute(&mut connection)
-    .await?;
+pub async fn inject_if_missing() -> Result<()> {
+    inject_if_missing_at(&paths::state_db_path()?).await
+}
 
+pub(crate) async fn inject_if_missing_at(path: &Path) -> Result<()> {
+    let mut session = CursorStateDb::write_session(path, true).await?;
     let token = local_token()?;
-    let account = sqlx::query("SELECT CAST(value AS TEXT) AS value FROM ItemTable WHERE key = ?")
-        .bind("cursorAuth/accessToken")
-        .fetch_optional(&mut connection)
-        .await?;
-    if account.is_some_and(|row| {
-        row.try_get::<String, _>("value")
-            .is_ok_and(|value| !value.trim().is_empty() && value != token)
-    }) {
+    if session
+        .get_item(ACCESS_TOKEN_KEY)
+        .await?
+        .is_some_and(|value| !value.trim().is_empty() && value != token)
+    {
         return Ok(());
     }
 
     let values = [
-        ("cursorAuth/accessToken", token.as_str()),
+        (ACCESS_TOKEN_KEY, token.as_str()),
         ("cursorAuth/refreshToken", token.as_str()),
         ("cursorAuth/cachedEmail", EMAIL),
         ("cursorAuth/cachedSignUpType", SIGN_UP_TYPE),
-        ("cursorAuth/stripeMembershipAuthId", SUBJECT),
+        ("cursorAuth/stripeMembershipAuthId", LOCAL_CURSOR_SUBJECT),
         ("cursorAuth/stripeMembershipType", MEMBERSHIP_TYPE),
         ("cursorAuth/stripeSubscriptionStatus", SUBSCRIPTION_STATUS),
     ];
-    let mut transaction = connection.begin().await?;
-    for (key, value) in values {
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(key)
-            .bind(value)
-            .execute(&mut *transaction)
-            .await?;
+    for (key, expected) in values {
+        if session.get_item(key).await?.as_deref() != Some(expected) {
+            session.stage_item_upsert(key, expected);
+        }
     }
-    transaction.commit().await?;
-    tracing::info!(
-        email = EMAIL,
-        subject = SUBJECT,
-        "injected local Cursor account"
-    );
+    if session.commit().await? {
+        tracing::info!(
+            email = EMAIL,
+            subject = LOCAL_CURSOR_SUBJECT,
+            "injected local Cursor account"
+        );
+    }
     Ok(())
-}
-
-pub(crate) fn is_local_cursor_authorization(authorization: &str) -> bool {
-    authorization
-        .strip_prefix("Bearer ")
-        .is_some_and(is_local_cursor_token)
-}
-
-pub(crate) fn authorization_subject(authorization: &str) -> Option<String> {
-    let (scheme, token) = authorization.trim().split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    jwt_subject(token.trim())
-}
-
-/// Extracts the JWT `sub` claim without verifying the signature, matching how
-/// Cursor's `getAuthIdFromToken` derives the Statsig `userID`. The subject is a
-/// cache key for the bootstrap data, not an authorization decision.
-pub(crate) fn jwt_subject(token: &str) -> Option<String> {
-    let mut parts = token.split('.');
-    let _header = parts.next()?;
-    let payload = parts.next()?.trim_end_matches('=');
-    let _signature = parts.next()?;
-    if parts.next().is_some() || payload.is_empty() {
-        return None;
-    }
-    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    value
-        .get("sub")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|subject| !subject.is_empty())
-        .map(str::to_owned)
 }
 
 fn is_local_cursor_token(token: &str) -> bool {
     local_token().is_ok_and(|local| local == token)
 }
 
-pub(super) fn local_token() -> Result<String> {
+pub(crate) fn local_token() -> Result<String> {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
-        "sub": SUBJECT,
+        "sub": LOCAL_CURSOR_SUBJECT,
         "email": EMAIL,
         "type": "session",
         "iss": "cursor-client",
         "scope": "openid profile email",
         "exp": 4070908800_u64
     }))?);
-    Ok(format!("{header}.{payload}.{SUBJECT}"))
+    Ok(format!("{header}.{payload}.{LOCAL_CURSOR_SUBJECT}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
+    use super::{
+        super::state_db::{
+            backup_path,
+            test_helpers::{delete_item, read_item, seed_item},
+        },
+        *,
+    };
 
     #[tokio::test]
     async fn reinjection_repairs_local_membership_cache() {
@@ -152,99 +122,79 @@ mod tests {
         let path = directory.path().join("state.vscdb");
         inject_if_missing_at(&path).await.unwrap();
 
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        sqlx::query("UPDATE ItemTable SET value = 'free' WHERE key = ?")
-            .bind("cursorAuth/stripeMembershipType")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM ItemTable WHERE key = ?")
-            .bind("cursorAuth/stripeMembershipAuthId")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        seed_item(&path, "cursorAuth/stripeMembershipType", "free").await;
+        delete_item(&path, "cursorAuth/stripeMembershipAuthId").await;
 
         inject_if_missing_at(&path).await.unwrap();
 
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        let membership_type: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-                .bind("cursorAuth/stripeMembershipType")
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
-        let membership_auth_id: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-                .bind("cursorAuth/stripeMembershipAuthId")
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
+        assert_eq!(
+            read_item(&path, "cursorAuth/stripeMembershipType").await,
+            MEMBERSHIP_TYPE
+        );
+        assert_eq!(
+            read_item(&path, "cursorAuth/stripeMembershipAuthId").await,
+            LOCAL_CURSOR_SUBJECT
+        );
+        assert!(backup_path(&path).exists());
 
-        assert_eq!(membership_type, MEMBERSHIP_TYPE);
-        assert_eq!(membership_auth_id, SUBJECT);
+        // A clean repeat call skips both write and backup.
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        inject_if_missing_at(&path).await.unwrap();
+        assert!(!backup_path(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn preserves_existing_official_account_without_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.vscdb");
+        seed_item(&path, ACCESS_TOKEN_KEY, "official-access-token").await;
+
+        inject_if_missing_at(&path).await.unwrap();
+
+        assert_eq!(
+            read_item(&path, ACCESS_TOKEN_KEY).await,
+            "official-access-token"
+        );
+        assert!(!backup_path(&path).exists());
     }
 
     #[test]
-    fn recognizes_only_the_injected_cursor_token() {
+    fn local_cursor_auth_classifies_local_official_and_anonymous_tokens() {
+        let inspector: Arc<dyn CursorAuthInspector> = Arc::new(LocalCursorAuth);
         let token = local_token().unwrap();
-        assert!(is_local_cursor_token(&token));
-        assert!(is_local_cursor_authorization(&format!("Bearer {token}")));
-        assert!(!is_local_cursor_authorization(&token));
-        assert!(!is_local_cursor_authorization(
-            "Bearer official-cursor-token"
-        ));
-        assert!(!is_local_cursor_token("official-cursor-token"));
-        assert!(!is_local_cursor_token(""));
-    }
+        let bearer = LocalCursorAuth::local_authorization_header();
 
-    #[test]
-    fn extracts_jwt_subject_from_valid_and_rejects_malformed_tokens() {
-        let local = local_token().unwrap();
-        assert_eq!(jwt_subject(&local).as_deref(), Some(SUBJECT));
+        assert_eq!(inspector.local_subject(), LOCAL_CURSOR_SUBJECT);
         assert_eq!(
-            authorization_subject(&format!("Bearer {local}")).as_deref(),
-            Some(SUBJECT)
+            inspector.classify_authorization(Some(&bearer)),
+            CursorAuthToken::Local
         );
         assert_eq!(
-            authorization_subject(&format!("bearer {local}")).as_deref(),
-            Some(SUBJECT)
+            inspector.classify_authorization(Some(&format!("bearer {token}"))),
+            CursorAuthToken::Local
         );
-
-        let official_payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"auth0|user_123"}"#);
-        let official = format!("eyJ0eXAiOiJKV1QifQ.{official_payload}.sig");
-        assert_eq!(jwt_subject(&official).as_deref(), Some("auth0|user_123"));
-
-        // Padded base64url payload is also accepted.
-        let padded_payload = format!("{}=", URL_SAFE_NO_PAD.encode(br#"{"sub":"auth0|padded"}"#));
+        assert!(inspector.is_local_authorization(Some(&bearer)));
         assert_eq!(
-            jwt_subject(&format!("hdr.{padded_payload}.sig")).as_deref(),
-            Some("auth0|padded")
+            inspector.authorization_subject(Some(&bearer)).as_deref(),
+            Some(LOCAL_CURSOR_SUBJECT)
         );
 
-        // Malformed inputs safely yield None.
-        let blank_sub = URL_SAFE_NO_PAD.encode(br#"{"sub":"   "}"#);
-        let numeric_sub = URL_SAFE_NO_PAD.encode(br#"{"sub":42}"#);
-        let not_object = URL_SAFE_NO_PAD.encode(br#"["sub"]"#);
-        let not_json = URL_SAFE_NO_PAD.encode(b"{bad-json");
-        for malformed in [
-            "",
-            "not-a-jwt",
-            "only.two",
-            "too.many.dots.here",
-            "hdr.!!!not-base64!!!.sig",
-            &format!("hdr.{blank_sub}.sig"),
-            &format!("hdr.{numeric_sub}.sig"),
-            &format!("hdr.{not_object}.sig"),
-            &format!("hdr.{not_json}.sig"),
-        ] {
-            assert_eq!(jwt_subject(malformed), None, "token={malformed:?}");
-        }
-        assert_eq!(authorization_subject(&local), None);
-        assert_eq!(authorization_subject(&format!("Basic {local}")), None);
+        assert_eq!(
+            inspector.classify_authorization(Some("Bearer official-cursor-token")),
+            CursorAuthToken::Official("official-cursor-token")
+        );
+        assert!(!inspector.is_local_authorization(Some("Bearer official-cursor-token")));
+        assert_eq!(
+            inspector.classify_authorization(Some(&token)),
+            CursorAuthToken::Anonymous
+        );
+        assert_eq!(
+            inspector.classify_authorization(Some("")),
+            CursorAuthToken::Anonymous
+        );
+        assert_eq!(
+            inspector.classify_authorization(None),
+            CursorAuthToken::Anonymous
+        );
     }
 }

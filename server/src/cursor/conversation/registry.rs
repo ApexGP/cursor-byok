@@ -7,7 +7,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cursor::{
-        prompting::PromptCompiler, tools::subagent_models::SubagentModelRegistry,
+        goal::{ComposerGoalReader, NoopComposerGoalReader},
+        prompting::PromptCompiler,
+        tools::subagent_models::SubagentModelRegistry,
         transport::TransportHandle,
     },
     model::{ConversationId, RunId},
@@ -34,6 +36,8 @@ pub(crate) struct ConversationDependencies {
     pub local_rules_dir: Option<std::path::PathBuf>,
     /// Task call id -> parent-selected subagent model variant.
     pub subagent_models: SubagentModelRegistry,
+    /// Reads persisted goal edits/clears from Cursor's composer cache.
+    pub composer_goals: Arc<dyn ComposerGoalReader>,
 }
 
 struct RegistryInner {
@@ -59,6 +63,24 @@ impl ConversationRegistry {
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::with_composer_goals(
+            store,
+            provider,
+            compiler,
+            web_cache,
+            local_rules_dir,
+            Arc::new(NoopComposerGoalReader),
+        )
+    }
+
+    pub fn with_composer_goals(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        compiler: PromptCompiler,
+        web_cache: WebCache,
+        local_rules_dir: Option<std::path::PathBuf>,
+        composer_goals: Arc<dyn ComposerGoalReader>,
+    ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
                 current: Mutex::new(HashMap::new()),
@@ -71,6 +93,7 @@ impl ConversationRegistry {
                     web_cache,
                     local_rules_dir,
                     subagent_models: SubagentModelRegistry::default(),
+                    composer_goals,
                 },
             }),
         }

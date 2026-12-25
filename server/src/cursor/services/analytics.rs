@@ -1,18 +1,14 @@
-//! Implements Cursor analytics endpoints and event handling.
-use axum::{
-    body::{to_bytes, Body, Bytes},
-    extract::Extension,
-    http::{header, HeaderValue, Request, Response, StatusCode},
-};
+//! Pure Statsig bootstrap generation and feature-gate patching for Cursor.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bytes::{BufMut, BytesMut};
+use bytes::Bytes;
 use prost::Message;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{api::cursor::proxy, local_app, Error, Result};
+use crate::{cursor::protocol::connect, Error, Result};
 
-pub const BOOTSTRAP_STATSIG_PATH: &str = "/aiserver.v1.AnalyticsService/BootstrapStatsig";
+use super::auth::LOCAL_CURSOR_SUBJECT;
+
 const AGENT_RETRIES_GATE: &str = "nal_agent_retries";
 /// Cursor's installed agent-host module fetches the model catalog directly from
 /// the official backend, bypassing the local proxy, then overwrites the
@@ -44,61 +40,33 @@ const LOCAL_RULE: &str = "local_enabled";
 const LEGACY_LOCAL_USER_ID: &str = "local_ultra";
 
 #[derive(Clone, PartialEq, Message)]
-struct BootstrapStatsigResponse {
+pub struct BootstrapStatsigResponse {
     #[prost(string, tag = "1")]
-    config: String,
+    pub config: String,
     #[prost(uint64, tag = "2")]
-    generated_at_ms: u64,
+    pub generated_at_ms: u64,
 }
 
-pub async fn bootstrap_statsig(
-    Extension(upstream): Extension<proxy::CursorProxy>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    tracing::info!("Cursor Statsig bootstrap requested");
-    let user_id = local_app::request_cursor_subject(request.headers());
-    if local_app::request_uses_local_cursor_token(request.headers()) {
-        consume_body(request).await?;
-        return local_response(user_id.as_deref());
-    }
-    match proxy::forward_buffered(&upstream, request).await {
-        Ok(response) if response.status.is_success() => match patch_upstream(response) {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                tracing::warn!(%error, "Cursor Statsig bootstrap was invalid; using local bootstrap");
-                local_response(user_id.as_deref())
-            }
-        },
-        Ok(response) => {
-            tracing::warn!(status = %response.status, "Cursor Statsig bootstrap was rejected; using local bootstrap");
-            local_response(user_id.as_deref())
-        }
-        Err(error) => {
-            tracing::warn!(%error, "Cursor Statsig bootstrap was unavailable; using local bootstrap");
-            local_response(user_id.as_deref())
-        }
-    }
-}
-
-async fn consume_body(request: Request<Body>) -> Result<()> {
-    to_bytes(request.into_body(), usize::MAX)
-        .await
-        .map_err(|error| Error::Protocol(format!("cannot read Statsig request body: {error}")))?;
-    Ok(())
-}
-
-fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
-    let (framed, payload) = unary_payload(&response.body)?;
+/// Decodes an upstream `BootstrapStatsigResponse` unary body, applies the
+/// required BYOK gate overrides, and re-encodes it with the original Connect
+/// framing preserved.
+pub fn patch_upstream_bootstrap(body: &[u8]) -> Result<Bytes> {
+    let (framed, payload) = connect::unary_payload(body)?;
     let mut message = BootstrapStatsigResponse::decode(payload)?;
     let mut config = serde_json::from_str::<Value>(&message.config)?;
     patch_statsig_gates(&mut config)?;
     let now = chrono::Utc::now().timestamp_millis() as u64;
     message.generated_at_ms = now;
     message.config = serde_json::to_string(&config)?;
-    Ok(response.with_body(encode_unary(&message, framed)))
+    Ok(connect::encode_unary_payload(
+        message.encode_to_vec(),
+        framed,
+    ))
 }
 
-fn local_response(user_id: Option<&str>) -> Result<Response<Body>> {
+/// Encodes a bare protobuf `BootstrapStatsigResponse` for a self-contained
+/// local Statsig bootstrap.
+pub fn encode_local_bootstrap(user_id: Option<&str>) -> Result<Vec<u8>> {
     let config = local_statsig_bootstrap(user_id)?;
     let generated_at_ms = config
         .get("time")
@@ -108,27 +76,13 @@ fn local_response(user_id: Option<&str>) -> Result<Response<Body>> {
         config: serde_json::to_string(&config)?,
         generated_at_ms,
     };
-    let body = message.encode_to_vec();
-    let mut response = Response::new(Body::from(body.clone()));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        body.len()
-            .to_string()
-            .parse()
-            .expect("body length is a valid header value"),
-    );
-    Ok(response)
+    Ok(message.encode_to_vec())
 }
 
 /// Builds a self-contained local Statsig bootstrap whose `user.userID` matches
 /// Cursor's JWT subject so the client's `StatsigDataAdapter.setData` and
 /// `updateUserSync` hash to the same cache key.
-pub(crate) fn local_statsig_bootstrap(user_id: Option<&str>) -> Result<Value> {
+pub fn local_statsig_bootstrap(user_id: Option<&str>) -> Result<Value> {
     let generated_at_ms = chrono::Utc::now().timestamp_millis() as u64;
     let user_id = effective_user_id(user_id);
     let mut config = json!({
@@ -154,7 +108,7 @@ pub(crate) fn local_statsig_bootstrap(user_id: Option<&str>) -> Result<Value> {
 /// Keeps a locally generated (or legacy `local_ultra`) Statsig bootstrap cache
 /// aligned with the active Cursor JWT subject without mutating official
 /// server-issued user metadata.
-pub(crate) fn reconcile_local_statsig_user(config: &mut Value, user_id: Option<&str>) {
+pub fn reconcile_local_statsig_user(config: &mut Value, user_id: Option<&str>) {
     let Some(root) = config.as_object_mut() else {
         return;
     };
@@ -189,10 +143,10 @@ fn effective_user_id(user_id: Option<&str>) -> &str {
     user_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(local_app::LOCAL_CURSOR_SUBJECT)
+        .unwrap_or(LOCAL_CURSOR_SUBJECT)
 }
 
-pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
+pub fn patch_statsig_gates(config: &mut Value) -> Result<()> {
     let hash_used = config
         .get("hash_used")
         .and_then(Value::as_str)
@@ -257,7 +211,7 @@ pub(crate) fn patch_statsig_gates(config: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn statsig_key(config: &Value, name: &str) -> String {
+pub fn statsig_key(config: &Value, name: &str) -> String {
     match config.get("hash_used").and_then(Value::as_str) {
         Some("djb2") => djb2(name),
         Some("sha256") => STANDARD.encode(Sha256::digest(name.as_bytes())),
@@ -265,7 +219,7 @@ pub(crate) fn statsig_key(config: &Value, name: &str) -> String {
     }
 }
 
-pub(crate) fn djb2(value: &str) -> String {
+pub fn djb2(value: &str) -> String {
     value
         .encode_utf16()
         .fold(0_u32, |hash, character| {
@@ -291,35 +245,6 @@ fn gate(name: &str, value: bool) -> Value {
         "id_type": "userID",
         "idType": "userID"
     })
-}
-
-fn unary_payload(body: &Bytes) -> Result<(bool, &[u8])> {
-    if body.len() < 5 {
-        return Ok((false, body));
-    }
-    let flags = body[0];
-    let length = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
-    if length != body.len() - 5 {
-        return Ok((false, body));
-    }
-    if flags != 0 {
-        return Err(Error::Protocol(format!(
-            "cannot patch compressed or terminal Statsig frame: flags={flags}"
-        )));
-    }
-    Ok((true, &body[5..]))
-}
-
-fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
-    let payload = message.encode_to_vec();
-    if !framed {
-        return Bytes::from(payload);
-    }
-    let mut output = BytesMut::with_capacity(5 + payload.len());
-    output.put_u8(0);
-    output.put_u32(payload.len() as u32);
-    output.extend_from_slice(&payload);
-    output.freeze()
 }
 
 #[cfg(test)]
@@ -359,8 +284,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn official_upstream_bootstrap_keeps_its_user_and_gets_local_gates() {
+    #[test]
+    fn official_upstream_bootstrap_keeps_its_user_and_gets_local_gates() {
         let config = json!({
             "hash_used": "djb2",
             "user": {
@@ -373,15 +298,10 @@ mod tests {
             config: config.to_string(),
             generated_at_ms: 1,
         };
-        let response = proxy::BufferedResponse {
-            status: StatusCode::OK,
-            headers: axum::http::HeaderMap::new(),
-            body: encode_unary(&message, true),
-        };
+        let framed_upstream = connect::encode_unary_payload(message.encode_to_vec(), true);
 
-        let patched = patch_upstream(response).unwrap();
-        let body = to_bytes(patched.into_body(), usize::MAX).await.unwrap();
-        let (framed, payload) = unary_payload(&body).unwrap();
+        let patched = patch_upstream_bootstrap(&framed_upstream).unwrap();
+        let (framed, payload) = connect::unary_payload(&patched).unwrap();
         assert!(framed);
         let message = BootstrapStatsigResponse::decode(payload).unwrap();
         let config: Value = serde_json::from_str(&message.config).unwrap();
@@ -403,10 +323,10 @@ mod tests {
     #[test]
     fn local_bootstrap_uses_the_jwt_subject_as_statsig_user_id() {
         let default = local_statsig_bootstrap(None).unwrap();
-        assert_eq!(default["user"]["userID"], local_app::LOCAL_CURSOR_SUBJECT);
+        assert_eq!(default["user"]["userID"], LOCAL_CURSOR_SUBJECT);
         assert_eq!(
             default["user"]["customIDs"]["localUserID"],
-            local_app::LOCAL_CURSOR_SUBJECT
+            LOCAL_CURSOR_SUBJECT
         );
         assert_eq!(default["feature_gates"][META_MCP_TOOL_GATE]["value"], true);
         assert_eq!(default["feature_gates"][MCP_META_SLIM_GATE]["value"], true);
@@ -423,7 +343,7 @@ mod tests {
         );
 
         let blank = local_statsig_bootstrap(Some("   ")).unwrap();
-        assert_eq!(blank["user"]["userID"], local_app::LOCAL_CURSOR_SUBJECT);
+        assert_eq!(blank["user"]["userID"], LOCAL_CURSOR_SUBJECT);
     }
 
     #[test]
@@ -471,46 +391,6 @@ mod tests {
     fn rejects_malformed_statsig_configs_and_compressed_frames() {
         assert!(patch_statsig_gates(&mut json!(null)).is_err());
         assert!(patch_statsig_gates(&mut json!({ "feature_gates": [] })).is_err());
-        assert!(unary_payload(&Bytes::from_static(&[1, 0, 0, 0, 1, 0])).is_err());
-    }
-
-    #[tokio::test]
-    async fn local_token_bootstrap_returns_matching_subject_without_upstream() {
-        let store = crate::store::Store::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        let clients = crate::network::NetworkClients::new(store);
-        let proxy = proxy::CursorProxy::cursor(clients);
-        let request = Request::builder()
-            .method("POST")
-            .uri(BOOTSTRAP_STATSIG_PATH)
-            .header(
-                header::AUTHORIZATION,
-                local_app::local_cursor_authorization(),
-            )
-            .body(Body::from(&b"ignored-request-body"[..]))
-            .unwrap();
-
-        let response = bootstrap_statsig(Extension(proxy), request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let message = BootstrapStatsigResponse::decode(body).unwrap();
-        let config: Value = serde_json::from_str(&message.config).unwrap();
-        assert_eq!(config["user"]["userID"], local_app::LOCAL_CURSOR_SUBJECT);
-        assert_eq!(config["feature_gates"][META_MCP_TOOL_GATE]["value"], true);
-        assert_eq!(config["feature_gates"][MCP_META_SLIM_GATE]["value"], true);
-        assert_eq!(
-            config["feature_gates"][MCP_INPUT_SCHEMA_JSON_GATE]["value"],
-            true
-        );
-        assert_eq!(config["feature_gates"][AGENT_HOST_GATE]["value"], false);
-        assert_eq!(
-            config["feature_gates"][AGENT_WEBSOCKET_GATE]["value"],
-            false
-        );
-        assert_eq!(
-            config["feature_gates"][SUBAGENT_SUPPORT_INTERRUPT_GATE]["value"],
-            true
-        );
+        assert!(patch_upstream_bootstrap(&[1, 0, 0, 0, 1, 0]).is_err());
     }
 }

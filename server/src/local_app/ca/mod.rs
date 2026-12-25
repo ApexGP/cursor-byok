@@ -1,5 +1,9 @@
 //! Installs and manages the local certificate authority.
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -22,6 +26,8 @@ use x509_parser::prelude::FromDer;
 use crate::{config::managed_data_dir, Error, Result};
 
 use super::CaState;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct CaManager {
@@ -75,12 +81,29 @@ impl CaManager {
         }
     }
 
+    /// Runs `state()` on Tokio's blocking thread pool so OS keychain/CryptoAPI
+    /// checks and disk reads never block async worker threads.
+    pub async fn state_async(&self) -> Result<CaState> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.state())
+            .await
+            .map_err(|error| Error::Store(format!("CA state check task failed: {error}")))?
+    }
+
     pub fn load(&self) -> Result<LoadedCa> {
         let cert = fs::read_to_string(self.cert_path())?;
         let key = fs::read_to_string(self.key_path())?;
         Ok(LoadedCa {
             issuer: parse_issuer(&cert, &key)?,
         })
+    }
+
+    /// Runs `load()` on Tokio's blocking thread pool.
+    pub async fn load_async(&self) -> Result<LoadedCa> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.load())
+            .await
+            .map_err(|error| Error::Store(format!("CA load task failed: {error}")))?
     }
 
     pub fn install_command(&self) -> Option<String> {
@@ -178,12 +201,27 @@ fn parse_issuer(cert: &str, key: &str) -> Result<Issuer<'static, KeyPair>> {
         .map_err(|error| Error::Config(format!("parse CA certificate: {error}")))
 }
 
-fn write_atomic(path: &std::path::Path, data: &[u8], _mode: u32) -> Result<()> {
-    let temp = path.with_extension("tmp");
+fn unique_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("ca");
+    target.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn write_atomic(path: &Path, data: &[u8], _mode: u32) -> Result<()> {
+    let temp = unique_temp_path(path);
     fs::write(&temp, data)?;
     #[cfg(unix)]
-    fs::set_permissions(&temp, fs::Permissions::from_mode(_mode))?;
-    fs::rename(&temp, path)?;
+    if let Err(error) = fs::set_permissions(&temp, fs::Permissions::from_mode(_mode)) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(_mode))?;
     Ok(())
@@ -240,5 +278,34 @@ fn linux_refresh_command() -> &'static str {
     match linux_anchor_file().parent().and_then(|dir| dir.to_str()) {
         Some("/usr/local/share/ca-certificates") => "update-ca-certificates",
         _ => "update-ca-trust extract",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn generates_and_loads_ca_via_async_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CaManager::at(dir.path().join("ca"));
+        assert!(matches!(
+            manager.state_async().await.unwrap(),
+            CaState::Missing
+        ));
+
+        manager.initialize_local().unwrap();
+        let _loaded = manager.load_async().await.unwrap();
+        assert!(dir.path().join("ca/ca.crt").is_file());
+        assert!(dir.path().join("ca/ca.key").is_file());
+    }
+
+    #[test]
+    fn unique_temp_paths_are_distinct() {
+        let target = Path::new("/tmp/ca/ca.crt");
+        let a = unique_temp_path(target);
+        let b = unique_temp_path(target);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), target.parent());
     }
 }

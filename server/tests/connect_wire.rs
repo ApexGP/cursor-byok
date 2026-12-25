@@ -14,13 +14,19 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use cursor_server::{
-    api::cursor,
-    cursor::prompting::{PromptAssets, PromptCompiler},
-    cursor::protocol::{
-        connect,
-        proto::{agent::v1 as pb, aiserver::v1 as ai},
+    api::cursor::{self, proxy::CursorProxy, CursorApiState},
+    cursor::{
+        prompting::{PromptAssets, PromptCompiler},
+        protocol::{
+            connect,
+            proto::{agent::v1 as pb, aiserver::v1 as ai},
+        },
+        services::{
+            auth::DefaultCursorAuthInspector, catalog_cache::CatalogCache,
+            knowledge::KnowledgeService,
+        },
+        transport::TransportRegistry,
     },
-    cursor::transport::TransportRegistry,
     model::{ModelConfigInput, ModelType, OPENAI_CHAT_ENDPOINT},
     network::NetworkClients,
 };
@@ -97,7 +103,7 @@ fn captured_kv_ack_hex_decodes_as_agent_client_message() {
 
 #[tokio::test]
 async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("prompt/cursor")
@@ -110,6 +116,13 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
         Arc::new(fake_provider::FakeProvider::default()),
         PromptCompiler::new(assets),
     );
+    let state = CursorApiState::new(
+        registry,
+        CursorProxy::cursor(clients),
+        KnowledgeService::with_root(directory.path().join("rules")).unwrap(),
+        CatalogCache::in_memory(),
+        Arc::new(DefaultCursorAuthInspector),
+    );
     let wire = ai::BidiAppendRequest {
         request_id: Some(ai::BidiRequestId {
             request_id: "gzip-request".into(),
@@ -121,8 +134,7 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     encoder.write_all(&wire).unwrap();
     let compressed = encoder.finish().unwrap();
 
-    let response = cursor::router(registry, clients)
-        .unwrap()
+    let response = cursor::router(state)
         .oneshot(
             Request::post("/aiserver.v1.BidiService/BidiAppend")
                 .header(header::CONTENT_TYPE, "application/proto")
@@ -142,7 +154,7 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
 
 #[tokio::test]
 async fn bidi_append_binary_payload_reaches_the_local_transport() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     let model = store
         .create_model(&ModelConfigInput {
             sort_order: 0,
@@ -182,6 +194,13 @@ async fn bidi_append_binary_payload_reaches_the_local_transport() {
         Arc::new(fake_provider::FakeProvider::default()),
         PromptCompiler::new(assets),
     );
+    let state = CursorApiState::new(
+        registry,
+        CursorProxy::cursor(clients),
+        KnowledgeService::with_root(directory.path().join("rules")).unwrap(),
+        CatalogCache::in_memory(),
+        Arc::new(DefaultCursorAuthInspector),
+    );
     let run = pb::AgentRunRequest {
         requested_model: Some(pb::RequestedModel {
             model_id: model.model_hash.clone(),
@@ -204,8 +223,7 @@ async fn bidi_append_binary_payload_reaches_the_local_transport() {
     }
     .encode_to_vec();
 
-    let response = cursor::router(registry, clients)
-        .unwrap()
+    let response = cursor::router(state)
         .oneshot(
             Request::post("/aiserver.v1.BidiService/BidiAppend")
                 .header(header::CONTENT_TYPE, "application/proto")

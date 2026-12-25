@@ -8,7 +8,7 @@ use crate::{
     cursor::{
         checkpoint::{CheckpointBuilder, PendingSteps},
         compile,
-        goal::{GoalHandle, STATUS_ACTIVE},
+        goal::{ClientGoal, GoalHandle, STATUS_ACTIVE},
         protocol::proto::agent::v1 as pb,
         services::{blob_sync::BlobSynchronizer, context_sync::RequestContextSynchronizer},
         tools::{
@@ -19,7 +19,6 @@ use crate::{
         },
         transport::{OrderedInbox, TransportHandle},
     },
-    local_app::composer_state::{self, ClientGoal},
     run::{CommandResult, RunEngine, RunHandle, RunPhase},
 };
 
@@ -678,8 +677,10 @@ async fn continue_goal(
     if let Some(conversation_id) = conversation_id.as_deref() {
         // Cursor owns goal edits, pause/resume, and clearing. It flushes them
         // to its cache immediately, so adopt them before extending the turn.
-        let client =
-            composer_state::read_goal(conversation_id, goal.created_at_ms().unwrap_or(0)).await;
+        let client = dependencies
+            .composer_goals
+            .read_goal(conversation_id, goal.created_at_ms().unwrap_or(0))
+            .await;
         match client {
             ClientGoal::Cleared => {
                 goal.clear(crate::cursor::tools::runtime::now_ms());

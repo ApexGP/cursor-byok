@@ -2,7 +2,7 @@
 use axum::{extract::State, Json};
 
 use crate::{
-    local_app::{CursorHarnessStatus, SetEnabled},
+    local_app::{CursorCatalogSync, CursorHarnessStatus, SetEnabled},
     Result,
 };
 
@@ -29,8 +29,8 @@ pub async fn set_enabled(
 
 pub async fn sync_model_cache(
     State(service): State<ControlService>,
-) -> Result<Json<crate::local_app::model_cache::CursorCatalogSync>> {
-    Ok(Json(service.sync_cursor_model_cache().await?))
+) -> Result<Json<CursorCatalogSync>> {
+    Ok(Json(service.cursor_harness().sync_model_cache().await?))
 }
 
 pub async fn restart_cursor(

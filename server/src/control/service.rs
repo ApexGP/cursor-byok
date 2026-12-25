@@ -186,22 +186,8 @@ impl ControlService {
         &self.cursor_harness
     }
 
-    /// Mirrors the configured models into Cursor's persisted catalog so the
-    /// picker keeps them after the agent-host module refreshes its
-    /// official-only catalog.
-    pub(crate) async fn sync_cursor_model_cache(
-        &self,
-    ) -> Result<crate::local_app::model_cache::CursorCatalogSync> {
-        if !self.store.cursor_takeover_enabled().await? {
-            return Ok(Default::default());
-        }
-        let port = self.store.port_settings().await?.service_port;
-        let service_url = (port != 0).then(|| format!("http://127.0.0.1:{port}"));
-        crate::local_app::model_cache::sync_with(&self.store, service_url.as_deref()).await
-    }
-
-    pub(crate) async fn sync_cursor_model_cache_best_effort(&self) {
-        if let Err(error) = self.sync_cursor_model_cache().await {
+    async fn sync_cursor_catalog_best_effort(&self) {
+        if let Err(error) = self.cursor_harness.sync_model_cache().await {
             tracing::warn!(%error, "failed to sync Cursor model cache");
         }
     }
@@ -254,19 +240,19 @@ impl ControlService {
 
     pub async fn create_models(&self, models: &[ModelConfigInput]) -> Result<Vec<ModelConfig>> {
         let saved = self.store.create_models(models).await?;
-        self.sync_cursor_model_cache_best_effort().await;
+        self.sync_cursor_catalog_best_effort().await;
         Ok(saved)
     }
 
     pub async fn reorder_models(&self, model_hashes: &[String]) -> Result<Vec<ModelConfig>> {
         let saved = self.store.reorder_models(model_hashes).await?;
-        self.sync_cursor_model_cache_best_effort().await;
+        self.sync_cursor_catalog_best_effort().await;
         Ok(saved)
     }
 
     pub async fn delete_model(&self, model_hash: &str) -> Result<()> {
         self.store.delete_model(model_hash).await?;
-        self.sync_cursor_model_cache_best_effort().await;
+        self.sync_cursor_catalog_best_effort().await;
         Ok(())
     }
 
@@ -276,7 +262,7 @@ impl ControlService {
         input: &ModelConfigInput,
     ) -> Result<ModelConfig> {
         let saved = self.store.update_model(model_hash, input).await?;
-        self.sync_cursor_model_cache_best_effort().await;
+        self.sync_cursor_catalog_best_effort().await;
         Ok(saved)
     }
 
@@ -463,7 +449,7 @@ impl ControlService {
     pub async fn import_v0049_models(&self) -> Result<LegacyModelImportResult> {
         let path = crate::config::v0049_config_path()?;
         let outcome = self.store.import_v0049_model_config(&path).await?;
-        self.sync_cursor_model_cache_best_effort().await;
+        self.sync_cursor_catalog_best_effort().await;
         Ok(LegacyModelImportResult {
             imported: outcome.imported,
             skipped: outcome.skipped,

@@ -12,7 +12,9 @@ use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
     cursor::{
-        conversation::ConversationRegistry, prompting::PromptCompiler,
+        conversation::ConversationRegistry,
+        goal::{ComposerGoalReader, NoopComposerGoalReader},
+        prompting::PromptCompiler,
         services::observability::CursorTraceService,
     },
     provider::Provider,
@@ -62,7 +64,14 @@ impl TransportRegistry {
         compiler: PromptCompiler,
         web_cache: WebCache,
     ) -> Self {
-        Self::build(store, provider, compiler, web_cache, None)
+        Self::build(
+            store,
+            provider,
+            compiler,
+            web_cache,
+            None,
+            Arc::new(NoopComposerGoalReader),
+        )
     }
 
     /// 附带本地 rules 目录的构造;编译请求上下文时会合并该目录下的 md 规则。
@@ -78,6 +87,7 @@ impl TransportRegistry {
             compiler,
             WebCache::default(),
             Some(local_rules_dir),
+            Arc::new(NoopComposerGoalReader),
         )
     }
 
@@ -88,7 +98,32 @@ impl TransportRegistry {
         web_cache: WebCache,
         local_rules_dir: std::path::PathBuf,
     ) -> Self {
-        Self::build(store, provider, compiler, web_cache, Some(local_rules_dir))
+        Self::build(
+            store,
+            provider,
+            compiler,
+            web_cache,
+            Some(local_rules_dir),
+            Arc::new(NoopComposerGoalReader),
+        )
+    }
+
+    pub fn with_composer_goals(
+        store: Store,
+        provider: Arc<dyn Provider>,
+        compiler: PromptCompiler,
+        web_cache: WebCache,
+        local_rules_dir: Option<std::path::PathBuf>,
+        composer_goals: Arc<dyn ComposerGoalReader>,
+    ) -> Self {
+        Self::build(
+            store,
+            provider,
+            compiler,
+            web_cache,
+            local_rules_dir,
+            composer_goals,
+        )
     }
 
     fn build(
@@ -97,6 +132,7 @@ impl TransportRegistry {
         compiler: PromptCompiler,
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
+        composer_goals: Arc<dyn ComposerGoalReader>,
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
@@ -105,12 +141,13 @@ impl TransportRegistry {
                 upstream: Mutex::new(HashMap::new()),
                 route_changed: Notify::new(),
                 traces: CursorTraceService::new(store.clone()),
-                conversations: ConversationRegistry::new(
+                conversations: ConversationRegistry::with_composer_goals(
                     store.clone(),
                     provider,
                     compiler,
                     web_cache.clone(),
                     local_rules_dir,
+                    composer_goals,
                 ),
                 store,
                 web_cache,

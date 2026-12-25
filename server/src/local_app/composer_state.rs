@@ -1,40 +1,43 @@
-//! Repairs Cursor's persisted composer bookkeeping after an interrupted run.
+//! Reads Cursor's persisted composer goal state and plans repairs for
+//! interrupted generations.
 //!
 //! Cursor sets `chatGenerationUUID` when a run starts and clears it when the
 //! run settles. A dropped stream or a shutdown mid-run leaves the sentinel
 //! persisted next to a non-generating status, and Cursor's idle goal
 //! reconciliation refuses to continue an active goal while the sentinel is
-//! set. The sentinel only lives in Cursor's own store, so the repair runs
-//! while Cursor is stopped, under the model-cache sync lock.
-//!
-//! Before writing, the database and its WAL/SHM sidecars are copied to a
-//! dedicated `.composer.bak` snapshot, and the row updates are committed in one
-//! transaction. A failed backup or update therefore leaves the original store
-//! intact.
+//! set. `plan_interrupted_generation_repairs` computes the `cursorDiskKV`
+//! updates so `catalog_sync` can commit them inside the same backup and
+//! transaction as catalog/config sync while Cursor is stopped.
 
-use std::{path::Path, time::Duration};
+use std::{future::Future, path::Path, pin::Pin, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use prost::Message;
 use serde_json::Value;
-use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, Result};
+use crate::cursor::{
+    goal::{ClientGoal, ComposerGoalReader},
+    protocol::proto::agent::v1 as pb,
+};
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+use super::state_db::{CursorStateDb, COMPOSER_PREFIX};
+
 /// Goal read-back happens inside a Run, so it must never stall the turn.
 const READ_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
-const COMPOSER_PREFIX: &str = "composerData:";
-const BACKUP_EXTENSION: &str = "vscdb.cursor-byok.composer.bak";
 
-/// What Cursor's composer cache says about the goal of a conversation.
-#[derive(Debug)]
-pub(crate) enum ClientGoal {
-    /// The cache is missing, unreadable, or older than the goal we hold.
-    Unknown,
-    /// The composer applied a newer checkpoint and no longer carries a goal.
-    Cleared,
-    Present(pb::GoalState),
+/// Local `ComposerGoalReader` backed by a read-only `CursorStateDb` connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalComposerGoalReader;
+
+impl ComposerGoalReader for LocalComposerGoalReader {
+    fn read_goal(
+        &self,
+        conversation_id: &str,
+        goal_since_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = ClientGoal> + Send + '_>> {
+        let conversation_id = conversation_id.to_owned();
+        Box::pin(async move { read_goal(&conversation_id, goal_since_ms).await })
+    }
 }
 
 /// Reads the goal Cursor persisted for `conversation_id`. Cursor flushes goal
@@ -42,7 +45,7 @@ pub(crate) enum ClientGoal {
 /// loop learns about them while a goal turn stays open. `goal_since_ms` is the
 /// goal's creation time: a cache older than that has not seen this goal yet.
 pub(crate) async fn read_goal(conversation_id: &str, goal_since_ms: u64) -> ClientGoal {
-    let Ok(path) = super::account::state_db_path() else {
+    let Ok(path) = super::paths::state_db_path() else {
         return ClientGoal::Unknown;
     };
     read_goal_at(&path, conversation_id, goal_since_ms).await
@@ -53,21 +56,11 @@ pub(crate) async fn read_goal_at(
     conversation_id: &str,
     goal_since_ms: u64,
 ) -> ClientGoal {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .busy_timeout(READ_BUSY_TIMEOUT);
-    let Ok(mut connection) = SqliteConnection::connect_with(&options).await else {
+    let Ok(mut db) = CursorStateDb::open_read_only(path, READ_BUSY_TIMEOUT).await else {
         return ClientGoal::Unknown;
     };
-    let row = sqlx::query("SELECT CAST(value AS TEXT) AS value FROM cursorDiskKV WHERE key = ?")
-        .bind(format!("{COMPOSER_PREFIX}{conversation_id}"))
-        .fetch_optional(&mut connection)
-        .await;
-    let Ok(Some(row)) = row else {
-        return ClientGoal::Unknown;
-    };
-    let Ok(text) = row.try_get::<String, _>("value") else {
+    let key = format!("{COMPOSER_PREFIX}{conversation_id}");
+    let Ok(Some(text)) = db.get_cursor_disk_kv(&key).await else {
         return ClientGoal::Unknown;
     };
     parse_goal(&text, goal_since_ms)
@@ -103,32 +96,15 @@ fn parse_goal(text: &str, goal_since_ms: u64) -> ClientGoal {
     }
 }
 
-/// Clears `chatGenerationUUID` from every composer Cursor already finished.
-/// Returns the number of repaired composers.
-pub(super) async fn repair_interrupted_generations(path: &Path) -> Result<usize> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .busy_timeout(BUSY_TIMEOUT);
-    let mut connection = SqliteConnection::connect_with(&options).await?;
-    let composer_table: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cursorDiskKV'",
-    )
-    .fetch_optional(&mut connection)
-    .await?;
-    if composer_table.is_none() {
-        return Ok(0);
-    }
-    let rows =
-        sqlx::query("SELECT key, CAST(value AS TEXT) AS value FROM cursorDiskKV WHERE key LIKE ?")
-            .bind(format!("{COMPOSER_PREFIX}%"))
-            .fetch_all(&mut connection)
-            .await?;
+/// Pure planner that clears `chatGenerationUUID` from every finished composer
+/// row in `rows`. Returns `(key, updated_json)` pairs ready to stage on a
+/// `StateDbWriteSession`.
+pub(crate) fn plan_interrupted_generation_repairs(
+    rows: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut pending = Vec::new();
-    for row in rows {
-        let key: String = row.try_get("key")?;
-        let text: String = row.try_get("value")?;
-        let Ok(mut composer) = serde_json::from_str::<Value>(&text) else {
+    for (key, text) in rows {
+        let Ok(mut composer) = serde_json::from_str::<Value>(text) else {
             continue;
         };
         let Some(composer) = composer.as_object_mut() else {
@@ -140,26 +116,11 @@ pub(super) async fn repair_interrupted_generations(path: &Path) -> Result<usize>
         if composer.remove("chatGenerationUUID").is_none() {
             continue;
         }
-        pending.push((key, serde_json::to_string(&*composer)?));
+        if let Ok(serialized) = serde_json::to_string(&*composer) {
+            pending.push((key.clone(), serialized));
+        }
     }
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    super::state_db::backup(path, BACKUP_EXTENSION)?;
-    let mut transaction = connection.begin().await?;
-    for (key, value) in &pending {
-        sqlx::query("UPDATE cursorDiskKV SET value = ? WHERE key = ?")
-            .bind(value)
-            .bind(key)
-            .execute(&mut *transaction)
-            .await?;
-    }
-    transaction.commit().await?;
-    tracing::info!(
-        repaired = pending.len(),
-        "cleared stale composer generation sentinels left by interrupted runs"
-    );
-    Ok(pending.len())
+    pending
 }
 
 /// Mirrors Cursor's own invariant: a run is over once the composer stopped
@@ -173,40 +134,47 @@ fn generation_finished(composer: &serde_json::Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
 
-    async fn connect(path: &Path) -> SqliteConnection {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true);
-        SqliteConnection::connect_with(&options).await.unwrap()
-    }
+    use crate::Result;
+
+    use super::{
+        super::state_db::{
+            backup_path,
+            test_helpers::{create_empty_db, read_cursor_disk_kv, seed_cursor_disk_kv},
+            BACKUP_EXTENSION,
+        },
+        *,
+    };
 
     async fn seed(path: &Path, composers: &[(&str, Value)]) {
-        let mut connection = connect(path).await;
-        sqlx::query("CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        for (key, composer) in composers {
-            sqlx::query("INSERT INTO cursorDiskKV(key, value) VALUES(?, ?)")
-                .bind(key)
-                .bind(composer.to_string())
-                .execute(&mut connection)
-                .await
-                .unwrap();
-        }
+        let serialized = composers
+            .iter()
+            .map(|(key, value)| (*key, value.to_string()))
+            .collect::<Vec<_>>();
+        let borrowed = serialized
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect::<Vec<_>>();
+        seed_cursor_disk_kv(path, &borrowed).await;
     }
 
     async fn read(path: &Path, key: &str) -> Value {
-        let mut connection = connect(path).await;
-        let text: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM cursorDiskKV WHERE key = ?")
-                .bind(key)
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
-        serde_json::from_str(&text).unwrap()
+        serde_json::from_str(&read_cursor_disk_kv(path, key).await).unwrap()
+    }
+
+    async fn repair_interrupted_generations(path: &Path) -> Result<usize> {
+        let mut session = CursorStateDb::write_session(path, false).await?;
+        let rows = session
+            .list_cursor_disk_kv_by_prefix(COMPOSER_PREFIX)
+            .await?;
+        let pending = plan_interrupted_generation_repairs(&rows);
+        let count = pending.len();
+        for (key, value) in pending {
+            session.stage_cursor_disk_kv_update(key, value);
+        }
+        session.commit().await?;
+        Ok(count)
     }
 
     #[tokio::test]
@@ -281,16 +249,10 @@ mod tests {
     async fn skips_stores_without_the_composer_table() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.vscdb");
-        SqliteConnection::connect_with(
-            &SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true),
-        )
-        .await
-        .unwrap();
+        create_empty_db(&path).await;
 
         assert_eq!(repair_interrupted_generations(&path).await.unwrap(), 0);
-        assert!(!path.with_extension(BACKUP_EXTENSION).exists());
+        assert!(!backup_path(&path).exists());
     }
 
     #[tokio::test]
@@ -307,7 +269,7 @@ mod tests {
         .await;
 
         assert_eq!(repair_interrupted_generations(&path).await.unwrap(), 0);
-        assert!(!path.with_extension(BACKUP_EXTENSION).exists());
+        assert!(!backup_path(&path).exists());
     }
 
     #[tokio::test]
@@ -322,7 +284,7 @@ mod tests {
             )],
         )
         .await;
-        std::fs::create_dir(path.with_extension(BACKUP_EXTENSION)).unwrap();
+        std::fs::create_dir(backup_path(&path)).unwrap();
 
         assert!(repair_interrupted_generations(&path).await.is_err());
         assert_eq!(
@@ -415,5 +377,11 @@ mod tests {
             read_goal_at(&path, "broken", 1_000).await,
             ClientGoal::Unknown
         ));
+    }
+
+    #[test]
+    fn local_composer_goal_reader_is_object_safe() {
+        let reader: Arc<dyn ComposerGoalReader> = Arc::new(LocalComposerGoalReader);
+        let _ = reader;
     }
 }

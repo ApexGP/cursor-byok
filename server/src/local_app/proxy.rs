@@ -1,4 +1,4 @@
-//! Configures the local application proxy.
+//! Configures the local application MITM proxy.
 use std::{
     collections::HashSet,
     net::SocketAddr,
@@ -11,12 +11,14 @@ use hudsucker::{
     rustls::crypto::aws_lc_rs,
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
 };
+use parking_lot::RwLock;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
-use parking_lot::RwLock;
-
 use crate::{
-    api::cursor::proxy::UPSTREAM_URL_HEADER, cursor::services::tab::is_tab_path, store::TabMode,
+    cursor::routes::{
+        is_handled_locally, is_managed_host, should_route_locally, UPSTREAM_URL_HEADER,
+    },
+    store::TabMode,
     Error, Result,
 };
 
@@ -124,7 +126,7 @@ impl HttpHandler for CursorRelay {
         }
         let locally_routed = should_route_locally(original.path(), *self.tab_mode.read());
         if is_managed_host(original.host().unwrap_or_default()) && locally_routed {
-            if !is_local_path(original.path()) {
+            if !is_handled_locally(original.path()) {
                 log_unhandled_path_once(original.path());
             }
             if let Ok(value) = original.to_string().parse() {
@@ -161,18 +163,6 @@ impl HttpHandler for CursorRelay {
     }
 }
 
-/// Hosts whose traffic must pass through the local backend so it can be
-/// routed to Cursor APIs or forwarded through the configured outbound proxy.
-/// `marketplace.cursorapi.com` is included because the extension gallery is not
-/// a `*.cursor.sh` host; without interception its CONNECT tunnel bypasses the
-/// system proxy and extension panels load directly.
-pub fn is_managed_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(host.as_str(), "api2.cursor.sh" | "api3.cursor.sh")
-        || host.ends_with(".cursor.sh")
-        || host.ends_with(".cursorapi.com")
-}
-
 /// Logs each unhandled Cursor path once so a Cursor update that adds a new
 /// model RPC is visible in normal INFO logs without flooding them.
 fn log_unhandled_path_once(path: &str) {
@@ -186,68 +176,6 @@ fn log_unhandled_path_once(path: &str) {
             );
         }
     }
-}
-
-fn is_local_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/agent.v1.AgentService/RunSSE"
-            | "/aiserver.v1.BidiService/BidiAppend"
-            | "/aiserver.v1.AiService/AvailableDocs"
-            | "/aiserver.v1.DashboardService/GetEffectiveUserPlugins"
-            | "/aiserver.v1.DashboardService/GetUserPrivacyMode"
-            | "/agent.v1.AgentService/UpdateConversationMetadata"
-            | "/aiserver.v1.AiService/GetServerConfig"
-            | "/aiserver.v1.ServerConfigService/GetServerConfig"
-            | "/aiserver.v1.AiService/AvailableModels"
-            | "/agent.v1.AgentService/GetUsableModels"
-            | "/aiserver.v1.AiService/GetUsableModels"
-            | "/agent.v1.AgentService/GetDefaultModelForCli"
-            | "/aiserver.v1.AiService/GetDefaultModelForCli"
-            | "/aiserver.v1.AiService/GetDefaultModel"
-            | "/aiserver.v1.AiService/GetDefaultModelNudgeData"
-            | "/aiserver.v1.AiService/GetLastDefaultModelNudge"
-            | "/aiserver.v1.AiService/GetModelLabels"
-            | "/aiserver.v1.CppService/AvailableModels"
-            | "/aiserver.v1.AuthService/GetEmail"
-            | "/aiserver.v1.AuthService/GetUserMeta"
-            | "/aiserver.v1.DashboardService/GetMe"
-            | "/aiserver.v1.DashboardService/GetTeams"
-            | "/aiserver.v1.DashboardService/GetUserProfile"
-            | "/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
-            | "/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants"
-            | "/aiserver.v1.AiService/KnowledgeBaseAdd"
-            | "/aiserver.v1.AiService/KnowledgeBaseList"
-            | "/aiserver.v1.AiService/KnowledgeBaseUpdate"
-            | "/aiserver.v1.AiService/KnowledgeBaseRemove"
-            | "/aiserver.v1.AiService/WriteGitCommitMessage"
-            | "/aiserver.v1.NetworkService/IsConnected"
-            | "/aiserver.v1.AnalyticsService/BootstrapStatsig"
-            | "/auth/full_stripe_profile"
-            | "/auth/stripe_profile"
-    )
-}
-
-fn should_route_locally(path: &str, tab_mode: TabMode) -> bool {
-    // Model catalog RPCs always stay local so Cursor can see BYOK models even
-    // when Tab is configured for direct mode.
-    is_model_catalog_path(path) || !(is_tab_path(path) && tab_mode == TabMode::Direct)
-}
-
-fn is_model_catalog_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/aiserver.v1.AiService/AvailableModels"
-            | "/aiserver.v1.CppService/AvailableModels"
-            | "/agent.v1.AgentService/GetUsableModels"
-            | "/aiserver.v1.AiService/GetUsableModels"
-            | "/agent.v1.AgentService/GetDefaultModelForCli"
-            | "/aiserver.v1.AiService/GetDefaultModelForCli"
-            | "/aiserver.v1.AiService/GetDefaultModel"
-            | "/aiserver.v1.AiService/GetDefaultModelNudgeData"
-            | "/aiserver.v1.AiService/GetLastDefaultModelNudge"
-            | "/aiserver.v1.AiService/GetModelLabels"
-    )
 }
 
 #[cfg(test)]
@@ -283,7 +211,10 @@ mod tests {
             "/auth/full_stripe_profile",
             "/auth/stripe_profile",
         ] {
-            assert!(is_local_path(path), "{path} must not reach Cursor upstream");
+            assert!(
+                is_handled_locally(path),
+                "{path} must not reach Cursor upstream"
+            );
         }
     }
 

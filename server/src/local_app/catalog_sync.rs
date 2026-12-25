@@ -1,4 +1,6 @@
-//! Keeps Cursor's persisted model catalog in sync with configured BYOK models.
+//! Keeps Cursor's persisted model catalog, composer bookkeeping, credentials,
+//! Statsig gates, and server-config URLs in sync inside a single atomic
+//! `CursorStateDb` write session.
 //!
 //! Cursor's agent-host module refreshes the catalog directly from the official
 //! backend, bypassing the local MITM proxy. That refresh overwrites
@@ -9,54 +11,54 @@
 //! the sync only runs while Cursor is stopped; restart paths stop Cursor, sync,
 //! then launch it again.
 
-use std::{path::Path, time::Duration};
+#[cfg(test)]
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
-use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 
 use crate::{
-    cursor::services::{analytics, model_catalog::cursor_catalog_entries},
+    cursor::{protocol::catalog::cursor_catalog_entries, services::auth::LOCAL_CURSOR_SUBJECT},
     model::ModelConfig,
     store::Store,
     Error, Result,
 };
 
-use super::account;
+use super::{
+    composer_state, creds_patch, paths, server_config_patch,
+    state_db::{
+        CursorStateDb, StateDbWriteSession, ACCESS_TOKEN_KEY, APP_USER_KEY, COMPOSER_PREFIX,
+        CURSOR_SERVER_CONFIG_KEY, STATSIG_BOOTSTRAP_KEY,
+    },
+    statsig_patch,
+};
 
-const APP_USER_KEY: &str =
-    "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
-const ACCESS_TOKEN_KEY: &str = "cursorAuth/accessToken";
-const CURSOR_SERVER_CONFIG_KEY: &str = "cursorai/serverConfig";
-const STATSIG_BOOTSTRAP_KEY: &str = "workbench.experiments.statsigBootstrap";
 const SYNCED_IDS_KEY: &str = "cursorByokModelIds";
-const BACKUP_EXTENSION: &str = "vscdb.cursor-byok.bak";
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Serializes the read-modify-write of Cursor's single applicationUser JSON.
-/// Concurrent model CRUD would otherwise race on stale model snapshots and
-/// drop entries.
-static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[derive(Debug, Default, serde::Serialize)]
+pub struct CursorCatalogSync {
+    pub model_ids: Vec<String>,
+    pub previous_ids: Vec<String>,
+}
 
 pub async fn sync_with(store: &Store, service_url: Option<&str>) -> Result<CursorCatalogSync> {
-    let _guard = SYNC_LOCK.lock().await;
     if super::process::cursor_running().await? {
         // Cursor keeps applicationUser in memory and periodically flushes it.
         // Writing while it runs loses the race and lets Cursor overwrite user
-        // model visibility choices; restart_cursor stops it before syncing.
+        // model visibility choices; restart paths stop Cursor before syncing.
         tracing::info!(
             "Cursor is running; skipping applicationUser state sync to preserve model preferences"
         );
         return Ok(CursorCatalogSync::default());
     }
-    let path = account::state_db_path()?;
-    if !path.exists() {
+    let path = paths::state_db_path()?;
+    if !tokio::fs::try_exists(&path).await? {
         return Ok(CursorCatalogSync::default());
     }
-    if let Err(error) = super::composer_state::repair_interrupted_generations(&path).await {
-        tracing::warn!(%error, "failed to repair interrupted composer generations");
-    }
+    // Acquire the state DB write lock before loading the model list so
+    // concurrent model CRUD cannot race on stale snapshots.
+    let session = CursorStateDb::write_session(&path, false).await?;
     let models = store.models().await?;
-    sync_at_with_service(&path, &models, service_url).await
+    sync_session(session, &models, service_url).await
 }
 
 #[cfg(test)]
@@ -64,29 +66,45 @@ pub(crate) async fn sync_at(path: &Path, models: &[ModelConfig]) -> Result<Curso
     sync_at_with_service(path, models, None).await
 }
 
+#[cfg(test)]
 pub(crate) async fn sync_at_with_service(
     path: &Path,
     models: &[ModelConfig],
     service_url: Option<&str>,
 ) -> Result<CursorCatalogSync> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .busy_timeout(BUSY_TIMEOUT);
-    let mut connection = SqliteConnection::connect_with(&options).await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
-    )
-    .execute(&mut connection)
-    .await?;
-    let row = sqlx::query("SELECT CAST(value AS TEXT) AS value FROM ItemTable WHERE key = ?")
-        .bind(APP_USER_KEY)
-        .fetch_optional(&mut connection)
-        .await?;
-    let Some(row) = row else {
+    let session = CursorStateDb::write_session(path, false).await?;
+    sync_session(session, models, service_url).await
+}
+
+async fn sync_session(
+    mut session: StateDbWriteSession,
+    models: &[ModelConfig],
+    service_url: Option<&str>,
+) -> Result<CursorCatalogSync> {
+    let mut repaired_composers = 0;
+    match session.list_cursor_disk_kv_by_prefix(COMPOSER_PREFIX).await {
+        Ok(rows) => {
+            let repairs = composer_state::plan_interrupted_generation_repairs(&rows);
+            repaired_composers = repairs.len();
+            for (key, value) in repairs {
+                session.stage_cursor_disk_kv_update(key, value);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to inspect composer generations for repair");
+        }
+    }
+
+    let Some(text) = session.get_item(APP_USER_KEY).await? else {
+        if session.commit().await? {
+            tracing::info!(
+                repaired_composers,
+                "cleared stale composer generation sentinels left by interrupted runs"
+            );
+        }
         return Ok(CursorCatalogSync::default());
     };
-    let text: String = row.try_get("value")?;
+
     let mut root: Value = serde_json::from_str(&text)
         .map_err(|error| Error::Config(format!("parse Cursor applicationUser state: {error}")))?;
     let original = root.clone();
@@ -137,139 +155,77 @@ pub(crate) async fn sync_at_with_service(
     remove_ids(settings, "userAddedModels", &stale_ids);
     remove_ids(settings, "userAddedModels", &new_ids);
     if let Some(service_url) = service_url {
-        patch_cursor_creds(root_object, service_url);
+        creds_patch::patch_cursor_creds(root_object, service_url);
     }
     if previous_ids != new_ids {
         root_object.insert(SYNCED_IDS_KEY.into(), string_array(&new_ids));
     }
 
-    if root == original {
+    let mut app_user_changed = false;
+    if root != original {
+        session.stage_item_upsert(APP_USER_KEY, serde_json::to_string(&root)?);
+        app_user_changed = true;
+    }
+
+    let mut statsig_changed = false;
+    let access_token = session.get_item(ACCESS_TOKEN_KEY).await.ok().flatten();
+    let existing_statsig = session.get_item(STATSIG_BOOTSTRAP_KEY).await.ok().flatten();
+    match statsig_patch::plan_statsig_patch(
+        existing_statsig.as_deref(),
+        access_token.as_deref(),
+        LOCAL_CURSOR_SUBJECT,
+    ) {
+        Ok(Some(updated)) => {
+            session.stage_item_upsert(STATSIG_BOOTSTRAP_KEY, updated);
+            statsig_changed = true;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "failed to patch Cursor Statsig cache");
+        }
+    }
+
+    let mut server_config_changed = false;
+    if let Some(service_url) = service_url {
+        let existing_config = session
+            .get_item(CURSOR_SERVER_CONFIG_KEY)
+            .await
+            .ok()
+            .flatten();
+        match server_config_patch::plan_server_config_patch(existing_config.as_deref(), service_url)
+        {
+            Ok(Some(updated)) => {
+                session.stage_item_upsert(CURSOR_SERVER_CONFIG_KEY, updated);
+                server_config_changed = true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "failed to patch Cursor server-config cache");
+            }
+        }
+    }
+
+    if session.commit().await? {
+        tracing::info!(
+            model_count = new_ids.len(),
+            previous_count = previous_ids.len(),
+            app_user_changed,
+            statsig_changed,
+            server_config_changed,
+            repaired_composers,
+            "synced Cursor state cache"
+        );
+    } else {
         tracing::info!(
             model_count = new_ids.len(),
             "Cursor state cache already in sync; skipping write"
         );
-    } else {
-        let updated = serde_json::to_string(&root)?;
-        super::state_db::backup(path, BACKUP_EXTENSION)?;
-        let mut transaction = connection.begin().await?;
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(APP_USER_KEY)
-            .bind(updated)
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
-        tracing::info!(
-            model_count = new_ids.len(),
-            previous_count = previous_ids.len(),
-            "synced local models into Cursor state cache"
-        );
     }
-    if let Err(error) = patch_statsig_bootstrap(path).await {
-        tracing::warn!(%error, "failed to patch Cursor Statsig cache");
-    }
-    if let Some(service_url) = service_url {
-        if let Err(error) = patch_server_config_cache(path, service_url).await {
-            tracing::warn!(%error, "failed to patch Cursor server-config cache");
-        }
-    }
+
     Ok(CursorCatalogSync {
         model_ids: new_ids,
         previous_ids,
     })
-}
-
-/// Cursor loads `workbench.experiments.statsigBootstrap` before the local
-/// `BootstrapStatsig` response is applied, so the agent-host, WebSocket, and
-/// MCP meta gates must also be patched (or seeded when absent) in this
-/// persisted cache with a `user.userID` matching the active JWT subject.
-async fn patch_statsig_bootstrap(path: &Path) -> Result<()> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .busy_timeout(BUSY_TIMEOUT);
-    let mut connection = SqliteConnection::connect_with(&options).await?;
-    let token_row = sqlx::query("SELECT CAST(value AS TEXT) AS value FROM ItemTable WHERE key = ?")
-        .bind(ACCESS_TOKEN_KEY)
-        .fetch_optional(&mut connection)
-        .await?;
-    let auth_subject = token_row
-        .and_then(|row| row.try_get::<String, _>("value").ok())
-        .and_then(|token| account::jwt_subject(&token));
-    let row = sqlx::query("SELECT CAST(value AS TEXT) AS value FROM ItemTable WHERE key = ?")
-        .bind(STATSIG_BOOTSTRAP_KEY)
-        .fetch_optional(&mut connection)
-        .await?;
-    let seeded = row.is_none();
-    let root = match row {
-        Some(row) => {
-            let text: String = row.try_get("value")?;
-            let mut parsed: Value = serde_json::from_str(&text)
-                .map_err(|error| Error::Config(format!("parse Cursor Statsig cache: {error}")))?;
-            analytics::reconcile_local_statsig_user(&mut parsed, auth_subject.as_deref());
-            analytics::patch_statsig_gates(&mut parsed)?;
-            parsed
-        }
-        None => analytics::local_statsig_bootstrap(auth_subject.as_deref())?,
-    };
-    let updated = serde_json::to_string(&root)?;
-    sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-        .bind(STATSIG_BOOTSTRAP_KEY)
-        .bind(updated)
-        .execute(&mut connection)
-        .await?;
-    tracing::info!(
-        seeded,
-        auth_subject = auth_subject.as_deref().unwrap_or(account::SUBJECT),
-        "patched Cursor Statsig cache (agent host + websocket disabled, MCP meta enabled)"
-    );
-    Ok(())
-}
-
-/// Cursor applies the persisted `cursorai/serverConfig` before the local
-/// `GetServerConfig` response. Rewrite its agent URLs so the agent host starts
-/// against the local service instead of the official agent backend.
-async fn patch_server_config_cache(path: &Path, service_url: &str) -> Result<()> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .busy_timeout(BUSY_TIMEOUT);
-    let mut connection = SqliteConnection::connect_with(&options).await?;
-    let row = sqlx::query("SELECT CAST(value AS TEXT) AS value FROM ItemTable WHERE key = ?")
-        .bind(CURSOR_SERVER_CONFIG_KEY)
-        .fetch_optional(&mut connection)
-        .await?;
-    let Some(row) = row else {
-        return Ok(());
-    };
-    let text: String = row.try_get("value")?;
-    let mut root: Value = serde_json::from_str(&text)
-        .map_err(|error| Error::Config(format!("parse Cursor server-config cache: {error}")))?;
-    let Some(agent) = root
-        .get_mut("agentUrlConfig")
-        .and_then(Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    agent.insert("agentUrl".into(), service_url.into());
-    agent.insert("agentnUrl".into(), service_url.into());
-    agent.insert("localLoopInferenceUrl".into(), "".into());
-    let updated = serde_json::to_string(&root)?;
-    sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-        .bind(CURSOR_SERVER_CONFIG_KEY)
-        .bind(updated)
-        .execute(&mut connection)
-        .await?;
-    tracing::info!(
-        service_url,
-        "pinned Cursor server-config cache agent URLs to the local service"
-    );
-    Ok(())
-}
-
-#[derive(Debug, Default, serde::Serialize)]
-pub(crate) struct CursorCatalogSync {
-    pub model_ids: Vec<String>,
-    pub previous_ids: Vec<String>,
 }
 
 fn merge_catalog(
@@ -291,27 +247,6 @@ fn merge_catalog(
     Ok(())
 }
 
-/// Cursor's extension-host transport bypasses `http.proxy`. With HTTP/2
-/// disabled it selects `cursorCreds.backendUrl` for Run/Bidi, so pin that URL to
-/// the local service as a fallback for an already-running instance. The primary
-/// path is launching Cursor with `--test-backend-url`; this state write also
-/// helps when the process predates the takeover. Keep the official account
-/// label and agent URLs untouched so official authentication keeps working.
-fn patch_cursor_creds(root: &mut Map<String, Value>, service_url: &str) {
-    let Some(creds) = root
-        .entry("cursorCreds")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-    else {
-        return;
-    };
-    if creds.get("backendUrl").and_then(Value::as_str) == Some(service_url) {
-        return;
-    }
-    creds.insert("backendUrl".into(), service_url.into());
-    tracing::info!(service_url, "pinned Cursor backendUrl to the local service");
-}
-
 fn remove_ids(settings: &mut Map<String, Value>, key: &str, ids: &[String]) {
     if let Some(values) = settings.get_mut(key).and_then(Value::as_array_mut) {
         values.retain(|value| {
@@ -328,8 +263,24 @@ fn string_array(values: &[String]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::model::{ModelConfig, ModelType, OPENAI_CHAT_ENDPOINT};
+    use super::{
+        super::{
+            account,
+            state_db::{
+                backup_path,
+                test_helpers::{
+                    create_empty_db, delete_item, read_cursor_disk_kv, read_item,
+                    seed_cursor_disk_kv, seed_item,
+                },
+                BACKUP_EXTENSION,
+            },
+        },
+        *,
+    };
+    use crate::{
+        cursor::services::analytics,
+        model::{ModelConfig, ModelType, OPENAI_CHAT_ENDPOINT},
+    };
 
     fn model() -> ModelConfig {
         ModelConfig {
@@ -362,37 +313,11 @@ mod tests {
     }
 
     async fn seed(path: &Path, application_user: Value) {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
-        )
-        .execute(&mut connection)
-        .await
-        .unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(APP_USER_KEY)
-            .bind(application_user.to_string())
-            .execute(&mut connection)
-            .await
-            .unwrap();
+        seed_item(path, APP_USER_KEY, &application_user.to_string()).await;
     }
 
     async fn read(path: &Path) -> Value {
-        serde_json::from_str(&read_raw(path).await).unwrap()
-    }
-
-    async fn read_raw(path: &Path) -> String {
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-            .bind(APP_USER_KEY)
-            .fetch_one(&mut connection)
-            .await
-            .unwrap()
+        serde_json::from_str(&read_item(path, APP_USER_KEY).await).unwrap()
     }
 
     #[tokio::test]
@@ -489,7 +414,8 @@ mod tests {
     async fn skips_the_write_when_the_state_is_already_current() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.vscdb");
-        let entry = crate::cursor::services::model_catalog::cursor_catalog_entries(&[model()])
+        let service_url = "http://127.0.0.1:59112";
+        let entry = cursor_catalog_entries(&[model()])
             .into_iter()
             .next()
             .expect("catalog entry");
@@ -501,16 +427,45 @@ mod tests {
                     "modelOverrideEnabled": [],
                     "modelOverrideDisabled": ["official-hidden"],
                 },
+                "cursorCreds": {
+                    "backendUrl": service_url,
+                },
                 "cursorByokModelIds": ["local-model"],
             }),
         )
         .await;
-        let before = read_raw(&path).await;
+        let current_statsig = analytics::local_statsig_bootstrap(Some(LOCAL_CURSOR_SUBJECT))
+            .unwrap()
+            .to_string();
+        seed_item(&path, STATSIG_BOOTSTRAP_KEY, &current_statsig).await;
+        let current_server_config = json!({
+            "agentUrlConfig": {
+                "agentUrl": service_url,
+                "agentnUrl": service_url,
+                "localLoopInferenceUrl": "",
+            }
+        })
+        .to_string();
+        seed_item(&path, CURSOR_SERVER_CONFIG_KEY, &current_server_config).await;
 
-        sync_at(&path, &[model()]).await.unwrap();
+        let before_app = read_item(&path, APP_USER_KEY).await;
+        let before_statsig = read_item(&path, STATSIG_BOOTSTRAP_KEY).await;
+        let before_config = read_item(&path, CURSOR_SERVER_CONFIG_KEY).await;
 
-        assert_eq!(read_raw(&path).await, before);
-        assert!(!path.with_extension(BACKUP_EXTENSION).exists());
+        sync_at_with_service(&path, &[model()], Some(service_url))
+            .await
+            .unwrap();
+
+        assert_eq!(read_item(&path, APP_USER_KEY).await, before_app);
+        assert_eq!(
+            read_item(&path, STATSIG_BOOTSTRAP_KEY).await,
+            before_statsig
+        );
+        assert_eq!(
+            read_item(&path, CURSOR_SERVER_CONFIG_KEY).await,
+            before_config
+        );
+        assert!(!backup_path(&path).exists());
     }
 
     #[tokio::test]
@@ -544,30 +499,12 @@ mod tests {
             },
             "has_updates": false,
         });
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(STATSIG_BOOTSTRAP_KEY)
-            .bind(statsig.to_string())
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        seed_item(&path, STATSIG_BOOTSTRAP_KEY, &statsig.to_string()).await;
 
         sync_at(&path, &[model()]).await.unwrap();
 
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        let value: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-                .bind(STATSIG_BOOTSTRAP_KEY)
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
-        let statsig: Value = serde_json::from_str(&value).unwrap();
+        let statsig: Value =
+            serde_json::from_str(&read_item(&path, STATSIG_BOOTSTRAP_KEY).await).unwrap();
         assert_eq!(statsig["user"]["userID"], "auth0|user_official");
         assert_eq!(statsig["feature_gates"][host_key]["value"], false);
         assert_eq!(statsig["feature_gates"][websocket_key]["value"], false);
@@ -613,42 +550,19 @@ mod tests {
             "feature_gates": {},
             "has_updates": true,
         });
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(ACCESS_TOKEN_KEY)
-            .bind(&token)
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(STATSIG_BOOTSTRAP_KEY)
-            .bind(legacy.to_string())
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        seed_item(&path, ACCESS_TOKEN_KEY, &token).await;
+        seed_item(&path, STATSIG_BOOTSTRAP_KEY, &legacy.to_string()).await;
 
         sync_at(&path, &[model()]).await.unwrap();
 
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        let value: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-                .bind(STATSIG_BOOTSTRAP_KEY)
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
-        let statsig: Value = serde_json::from_str(&value).unwrap();
-        assert_eq!(statsig["user"]["userID"], account::SUBJECT);
+        let statsig: Value =
+            serde_json::from_str(&read_item(&path, STATSIG_BOOTSTRAP_KEY).await).unwrap();
+        assert_eq!(statsig["user"]["userID"], LOCAL_CURSOR_SUBJECT);
         assert_eq!(
             statsig["user"]["customIDs"]["localUserID"],
-            account::SUBJECT
+            LOCAL_CURSOR_SUBJECT
         );
-        assert_eq!(statsig["sdkParams"]["stableID"], account::SUBJECT);
+        assert_eq!(statsig["sdkParams"]["stableID"], LOCAL_CURSOR_SUBJECT);
         assert_eq!(statsig["feature_gates"]["meta_mcp_tool"]["value"], true);
         assert_eq!(
             statsig["feature_gates"]["mcp_meta_tool_slim_descriptors"]["value"],
@@ -656,26 +570,13 @@ mod tests {
         );
 
         // Removing the row seeds a fresh local bootstrap on the next sync.
-        sqlx::query("DELETE FROM ItemTable WHERE key = ?")
-            .bind(STATSIG_BOOTSTRAP_KEY)
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        delete_item(&path, STATSIG_BOOTSTRAP_KEY).await;
 
         sync_at(&path, &[model()]).await.unwrap();
 
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        let seeded: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-                .bind(STATSIG_BOOTSTRAP_KEY)
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
-        let statsig: Value = serde_json::from_str(&seeded).unwrap();
-        assert_eq!(statsig["user"]["userID"], account::SUBJECT);
+        let statsig: Value =
+            serde_json::from_str(&read_item(&path, STATSIG_BOOTSTRAP_KEY).await).unwrap();
+        assert_eq!(statsig["user"]["userID"], LOCAL_CURSOR_SUBJECT);
         assert_eq!(statsig["feature_gates"]["meta_mcp_tool"]["value"], true);
     }
 
@@ -691,23 +592,8 @@ mod tests {
             }),
         )
         .await;
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(ACCESS_TOKEN_KEY)
-            .bind("not-a-jwt")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(STATSIG_BOOTSTRAP_KEY)
-            .bind("{broken-json")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        seed_item(&path, ACCESS_TOKEN_KEY, "not-a-jwt").await;
+        seed_item(&path, STATSIG_BOOTSTRAP_KEY, "{broken-json").await;
 
         let result = sync_at(&path, &[model()]).await.unwrap();
         assert_eq!(result.model_ids, vec!["local-model"]);
@@ -760,41 +646,26 @@ mod tests {
             json!({ "availableDefaultModels2": [], "aiSettings": {} }),
         )
         .await;
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(CURSOR_SERVER_CONFIG_KEY)
-            .bind(
-                json!({
-                    "agentUrlConfig": {
-                        "agentUrl": "https://agentn.global.api5.cursor.sh",
-                        "agentnUrl": "https://agentn.global.api5.cursor.sh",
-                        "localLoopInferenceUrl": "https://agentn.global.api5.cursor.sh"
-                    }
-                })
-                .to_string(),
-            )
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        seed_item(
+            &path,
+            CURSOR_SERVER_CONFIG_KEY,
+            &json!({
+                "agentUrlConfig": {
+                    "agentUrl": "https://agentn.global.api5.cursor.sh",
+                    "agentnUrl": "https://agentn.global.api5.cursor.sh",
+                    "localLoopInferenceUrl": "https://agentn.global.api5.cursor.sh"
+                }
+            })
+            .to_string(),
+        )
+        .await;
 
         sync_at_with_service(&path, &[model()], Some("http://127.0.0.1:59112"))
             .await
             .unwrap();
 
-        let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .unwrap();
-        let value: String =
-            sqlx::query_scalar("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?")
-                .bind(CURSOR_SERVER_CONFIG_KEY)
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
-        let config: Value = serde_json::from_str(&value).unwrap();
+        let config: Value =
+            serde_json::from_str(&read_item(&path, CURSOR_SERVER_CONFIG_KEY).await).unwrap();
         assert_eq!(
             config["agentUrlConfig"]["agentnUrl"],
             "http://127.0.0.1:59112"
@@ -810,38 +681,76 @@ mod tests {
     async fn malformed_state_is_left_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.vscdb");
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
-        )
-        .execute(&mut connection)
-        .await
-        .unwrap();
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(APP_USER_KEY)
-            .bind("{not-json")
-            .execute(&mut connection)
-            .await
-            .unwrap();
-        drop(connection);
+        seed_item(&path, APP_USER_KEY, "{not-json").await;
 
         assert!(sync_at(&path, &[model()]).await.is_err());
-        assert!(!path.with_extension(BACKUP_EXTENSION).exists());
+        assert!(!backup_path(&path).exists());
     }
 
     #[tokio::test]
     async fn missing_state_key_is_a_noop() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.vscdb");
-        let options = SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        SqliteConnection::connect_with(&options).await.unwrap();
+        create_empty_db(&path).await;
 
         sync_at(&path, &[model()]).await.unwrap();
-        assert!(!path.with_extension(BACKUP_EXTENSION).exists());
+        assert!(!backup_path(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn repairs_composers_and_syncs_all_caches_in_one_transaction_and_one_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.vscdb");
+        let service_url = "http://127.0.0.1:59112";
+        seed(
+            &path,
+            json!({
+                "availableDefaultModels2": [],
+                "aiSettings": {},
+                "cursorCreds": { "backendUrl": "https://api2.cursor.sh" },
+            }),
+        )
+        .await;
+        seed_item(
+            &path,
+            CURSOR_SERVER_CONFIG_KEY,
+            &json!({
+                "agentUrlConfig": {
+                    "agentUrl": "https://agentn.global.api5.cursor.sh",
+                    "agentnUrl": "https://agentn.global.api5.cursor.sh",
+                    "localLoopInferenceUrl": "https://agentn.global.api5.cursor.sh",
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        seed_cursor_disk_kv(
+            &path,
+            &[(
+                "composerData:finished",
+                r#"{"status":"completed","chatGenerationUUID":"run-1"}"#,
+            )],
+        )
+        .await;
+
+        sync_at_with_service(&path, &[model()], Some(service_url))
+            .await
+            .unwrap();
+
+        let composer: Value =
+            serde_json::from_str(&read_cursor_disk_kv(&path, "composerData:finished").await)
+                .unwrap();
+        assert!(composer.get("chatGenerationUUID").is_none());
+        assert!(backup_path(&path).exists());
+        assert!(!path
+            .with_extension("vscdb.cursor-byok.composer.bak")
+            .exists());
+
+        // Deleting the backup and syncing again must be a clean no-op.
+        std::fs::remove_file(backup_path(&path)).unwrap();
+        sync_at_with_service(&path, &[model()], Some(service_url))
+            .await
+            .unwrap();
+        assert!(!backup_path(&path).exists());
     }
 }

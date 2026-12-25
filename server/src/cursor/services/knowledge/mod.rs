@@ -5,98 +5,119 @@
 mod store;
 mod sync;
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
-use axum::{
-    body::{to_bytes, Body, Bytes},
-    extract::Extension,
-    http::{header, Request, Response},
-};
+use bytes::Bytes;
 use prost::Message;
 
-use crate::{api::cursor::proxy, config, cursor::protocol::connect, Result};
+use crate::{config, cursor::protocol::connect, Result};
 
 pub(crate) use store::{RuleRecord, RuleStore};
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseAddRequest {
+pub struct KnowledgeBaseAddRequest {
     #[prost(string, tag = "1")]
-    knowledge: String,
+    pub knowledge: String,
     #[prost(string, tag = "2")]
-    title: String,
+    pub title: String,
     #[prost(string, tag = "3")]
-    git_origin: String,
+    pub git_origin: String,
     #[prost(string, optional, tag = "4")]
-    composer_id: Option<String>,
+    pub composer_id: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseAddResponse {
+pub struct KnowledgeBaseAddResponse {
     #[prost(bool, tag = "1")]
-    success: bool,
+    pub success: bool,
     #[prost(string, tag = "2")]
-    id: String,
+    pub id: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseListRequest {
+pub struct KnowledgeBaseListRequest {
     #[prost(int32, optional, tag = "1")]
-    limit: Option<i32>,
+    pub limit: Option<i32>,
     #[prost(string, optional, tag = "2")]
-    git_origin: Option<String>,
+    pub git_origin: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseListResponse {
+pub struct KnowledgeBaseListResponse {
     #[prost(bool, tag = "1")]
-    success: bool,
+    pub success: bool,
     #[prost(message, repeated, tag = "2")]
-    all_results: Vec<KnowledgeBaseListItem>,
+    pub all_results: Vec<KnowledgeBaseListItem>,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseListItem {
+pub struct KnowledgeBaseListItem {
     #[prost(string, tag = "1")]
-    id: String,
+    pub id: String,
     #[prost(string, tag = "2")]
-    knowledge: String,
+    pub knowledge: String,
     #[prost(string, tag = "3")]
-    title: String,
+    pub title: String,
     #[prost(string, tag = "4")]
-    created_at: String,
+    pub created_at: String,
     #[prost(bool, tag = "5")]
-    is_generated: bool,
+    pub is_generated: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseUpdateRequest {
+pub struct KnowledgeBaseUpdateRequest {
     #[prost(string, tag = "1")]
-    id: String,
+    pub id: String,
     #[prost(string, tag = "2")]
-    knowledge: String,
+    pub knowledge: String,
     #[prost(string, tag = "3")]
-    title: String,
+    pub title: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseUpdateResponse {
+pub struct KnowledgeBaseUpdateResponse {
     #[prost(bool, tag = "1")]
-    success: bool,
+    pub success: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseRemoveRequest {
+pub struct KnowledgeBaseRemoveRequest {
     #[prost(string, tag = "1")]
-    id: String,
+    pub id: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub(crate) struct KnowledgeBaseRemoveResponse {
+pub struct KnowledgeBaseRemoveResponse {
     #[prost(bool, tag = "1")]
-    success: bool,
+    pub success: bool,
 }
 
-/// 规则存储与并发锁;经 axum Extension 注入四个 handler。
+/// Result of a `KnowledgeService` operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KnowledgeOutcome<T> {
+    /// Upstream handled the RPC and its 2xx body was mirrored into local state.
+    Upstream(Bytes),
+    /// Upstream was unavailable or rejected the call; served from local cache.
+    Local(T),
+}
+
+/// Abstracts upstream RPC forwarding and offline journal replay so
+/// `KnowledgeService` stays independent of HTTP/proxy transport details.
+pub trait KnowledgeUpstream: Send + Sync {
+    /// Forwards the current KnowledgeBase RPC to upstream.
+    /// Returns `Some(body)` on 2xx, or `None` when unreachable or rejected.
+    fn forward_current(&self) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + '_>>;
+
+    /// Replays a queued offline mutation to `path` with raw protobuf `payload`.
+    /// Returns `Some(body)` on 2xx, or `None` when unreachable or rejected.
+    fn replay_unary<'a>(
+        &'a self,
+        path: &'static str,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + 'a>>;
+}
+
+/// 规则存储与并发锁;串行化离线日志回放与本地 markdown 缓存读写。
 #[derive(Clone)]
 pub struct KnowledgeService {
     inner: Arc<Inner>,
@@ -121,24 +142,18 @@ impl KnowledgeService {
             }),
         })
     }
-}
 
-pub async fn add(
-    Extension(upstream): Extension<proxy::CursorProxy>,
-    Extension(service): Extension<KnowledgeService>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let (parts, body) = buffered(request).await?;
-    let message: KnowledgeBaseAddRequest = connect::decode_unary(&body)?;
-    let _guard = service.inner.lock.lock().await;
-    let store = &service.inner.store;
+    pub async fn add(
+        &self,
+        upstream: &dyn KnowledgeUpstream,
+        message: KnowledgeBaseAddRequest,
+    ) -> Result<KnowledgeOutcome<KnowledgeBaseAddResponse>> {
+        let _guard = self.inner.lock.lock().await;
+        let store = &self.inner.store;
 
-    if sync::replay(&upstream, &parts.headers, store).await? {
-        match proxy::forward_buffered(&upstream, Request::from_parts(parts, Body::from(body))).await
-        {
-            Ok(response) if response.status.is_success() => {
-                if let Ok(reply) = connect::decode_unary::<KnowledgeBaseAddResponse>(&response.body)
-                {
+        if sync::replay(upstream, store).await? {
+            if let Some(body) = upstream.forward_current().await {
+                if let Ok(reply) = connect::decode_unary::<KnowledgeBaseAddResponse>(&body) {
                     if reply.success && !reply.id.is_empty() {
                         store.upsert(&RuleRecord {
                             id: reply.id,
@@ -150,105 +165,82 @@ pub async fn add(
                         })?;
                     }
                 }
-                return Ok(response.into_response());
-            }
-            Ok(response) => {
-                tracing::warn!(status = %response.status, "rules upstream rejected add; storing locally");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "rules upstream unavailable for add; storing locally");
+                return Ok(KnowledgeOutcome::Upstream(body));
             }
         }
+
+        let id = format!("{}{}", store::LOCAL_ID_PREFIX, uuid::Uuid::new_v4());
+        store.upsert(&RuleRecord {
+            id: id.clone(),
+            knowledge: message.knowledge,
+            title: message.title,
+            created_at: now(),
+            is_generated: false,
+            git_origin: message.git_origin,
+        })?;
+        store.record_add(&id)?;
+        Ok(KnowledgeOutcome::Local(KnowledgeBaseAddResponse {
+            success: true,
+            id,
+        }))
     }
 
-    let id = format!("{}{}", store::LOCAL_ID_PREFIX, uuid::Uuid::new_v4());
-    store.upsert(&RuleRecord {
-        id: id.clone(),
-        knowledge: message.knowledge,
-        title: message.title,
-        created_at: now(),
-        is_generated: false,
-        git_origin: message.git_origin,
-    })?;
-    store.record_add(&id)?;
-    proto(KnowledgeBaseAddResponse { success: true, id })
-}
+    pub async fn list(
+        &self,
+        upstream: &dyn KnowledgeUpstream,
+        message: KnowledgeBaseListRequest,
+    ) -> Result<KnowledgeOutcome<KnowledgeBaseListResponse>> {
+        let _guard = self.inner.lock.lock().await;
+        let store = &self.inner.store;
+        let git_origin = message.git_origin.unwrap_or_default();
 
-pub async fn list(
-    Extension(upstream): Extension<proxy::CursorProxy>,
-    Extension(service): Extension<KnowledgeService>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let (parts, body) = buffered(request).await?;
-    let message: KnowledgeBaseListRequest = connect::decode_unary(&body)?;
-    let _guard = service.inner.lock.lock().await;
-    let store = &service.inner.store;
-    let git_origin = message.git_origin.unwrap_or_default();
-
-    if sync::replay(&upstream, &parts.headers, store).await? {
-        match proxy::forward_buffered(&upstream, Request::from_parts(parts, Body::from(body))).await
-        {
-            Ok(response) if response.status.is_success() => {
-                if let Ok(reply) =
-                    connect::decode_unary::<KnowledgeBaseListResponse>(&response.body)
-                {
+        if sync::replay(upstream, store).await? {
+            if let Some(body) = upstream.forward_current().await {
+                if let Ok(reply) = connect::decode_unary::<KnowledgeBaseListResponse>(&body) {
                     // 带 git_origin 过滤的列表只是子集,整体覆盖会误删其他规则。
                     if reply.success && git_origin.is_empty() {
                         sync::mirror(store, reply.all_results)?;
                     }
                 }
-                return Ok(response.into_response());
-            }
-            Ok(response) => {
-                tracing::warn!(status = %response.status, "rules upstream rejected list; serving local cache");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "rules upstream unavailable for list; serving local cache");
+                return Ok(KnowledgeOutcome::Upstream(body));
             }
         }
-    }
 
-    let mut records = store.list()?;
-    if !git_origin.is_empty() {
-        records.retain(|record| record.git_origin == git_origin);
-    }
-    if let Some(limit) = message.limit {
-        if limit >= 0 {
-            records.truncate(limit as usize);
+        let mut records = store.list()?;
+        if !git_origin.is_empty() {
+            records.retain(|record| record.git_origin == git_origin);
         }
+        if let Some(limit) = message.limit {
+            if limit >= 0 {
+                records.truncate(limit as usize);
+            }
+        }
+        Ok(KnowledgeOutcome::Local(KnowledgeBaseListResponse {
+            success: true,
+            all_results: records
+                .into_iter()
+                .map(|record| KnowledgeBaseListItem {
+                    id: record.id,
+                    knowledge: record.knowledge,
+                    title: record.title,
+                    created_at: record.created_at,
+                    is_generated: record.is_generated,
+                })
+                .collect(),
+        }))
     }
-    proto(KnowledgeBaseListResponse {
-        success: true,
-        all_results: records
-            .into_iter()
-            .map(|record| KnowledgeBaseListItem {
-                id: record.id,
-                knowledge: record.knowledge,
-                title: record.title,
-                created_at: record.created_at,
-                is_generated: record.is_generated,
-            })
-            .collect(),
-    })
-}
 
-pub async fn update(
-    Extension(upstream): Extension<proxy::CursorProxy>,
-    Extension(service): Extension<KnowledgeService>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let (parts, body) = buffered(request).await?;
-    let message: KnowledgeBaseUpdateRequest = connect::decode_unary(&body)?;
-    let _guard = service.inner.lock.lock().await;
-    let store = &service.inner.store;
+    pub async fn update(
+        &self,
+        upstream: &dyn KnowledgeUpstream,
+        message: KnowledgeBaseUpdateRequest,
+    ) -> Result<KnowledgeOutcome<KnowledgeBaseUpdateResponse>> {
+        let _guard = self.inner.lock.lock().await;
+        let store = &self.inner.store;
 
-    if sync::replay(&upstream, &parts.headers, store).await? {
-        match proxy::forward_buffered(&upstream, Request::from_parts(parts, Body::from(body))).await
-        {
-            Ok(response) if response.status.is_success() => {
-                if let Ok(reply) =
-                    connect::decode_unary::<KnowledgeBaseUpdateResponse>(&response.body)
-                {
+        if sync::replay(upstream, store).await? {
+            if let Some(body) = upstream.forward_current().await {
+                if let Ok(reply) = connect::decode_unary::<KnowledgeBaseUpdateResponse>(&body) {
                     if reply.success {
                         let existing = store.get(&message.id)?;
                         store.upsert(&RuleRecord {
@@ -267,90 +259,165 @@ pub async fn update(
                         })?;
                     }
                 }
-                return Ok(response.into_response());
-            }
-            Ok(response) => {
-                tracing::warn!(status = %response.status, "rules upstream rejected update; storing locally");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "rules upstream unavailable for update; storing locally");
+                return Ok(KnowledgeOutcome::Upstream(body));
             }
         }
+
+        let Some(mut record) = store.get(&message.id)? else {
+            return Ok(KnowledgeOutcome::Local(KnowledgeBaseUpdateResponse {
+                success: false,
+            }));
+        };
+        record.knowledge = message.knowledge;
+        record.title = message.title;
+        store.upsert(&record)?;
+        store.record_update(&message.id)?;
+        Ok(KnowledgeOutcome::Local(KnowledgeBaseUpdateResponse {
+            success: true,
+        }))
     }
 
-    let Some(mut record) = store.get(&message.id)? else {
-        return proto(KnowledgeBaseUpdateResponse { success: false });
-    };
-    record.knowledge = message.knowledge;
-    record.title = message.title;
-    store.upsert(&record)?;
-    store.record_update(&message.id)?;
-    proto(KnowledgeBaseUpdateResponse { success: true })
-}
+    pub async fn remove(
+        &self,
+        upstream: &dyn KnowledgeUpstream,
+        message: KnowledgeBaseRemoveRequest,
+    ) -> Result<KnowledgeOutcome<KnowledgeBaseRemoveResponse>> {
+        let _guard = self.inner.lock.lock().await;
+        let store = &self.inner.store;
 
-pub async fn remove(
-    Extension(upstream): Extension<proxy::CursorProxy>,
-    Extension(service): Extension<KnowledgeService>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let (parts, body) = buffered(request).await?;
-    let message: KnowledgeBaseRemoveRequest = connect::decode_unary(&body)?;
-    let _guard = service.inner.lock.lock().await;
-    let store = &service.inner.store;
-
-    if sync::replay(&upstream, &parts.headers, store).await? {
-        match proxy::forward_buffered(&upstream, Request::from_parts(parts, Body::from(body))).await
-        {
-            Ok(response) if response.status.is_success() => {
-                if let Ok(reply) =
-                    connect::decode_unary::<KnowledgeBaseRemoveResponse>(&response.body)
-                {
+        if sync::replay(upstream, store).await? {
+            if let Some(body) = upstream.forward_current().await {
+                if let Ok(reply) = connect::decode_unary::<KnowledgeBaseRemoveResponse>(&body) {
                     if reply.success {
                         store.remove(&message.id)?;
                     }
                 }
-                return Ok(response.into_response());
-            }
-            Ok(response) => {
-                tracing::warn!(status = %response.status, "rules upstream rejected remove; removing locally");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "rules upstream unavailable for remove; removing locally");
+                return Ok(KnowledgeOutcome::Upstream(body));
             }
         }
+
+        store.remove(&message.id)?;
+        store.record_remove(&message.id)?;
+        Ok(KnowledgeOutcome::Local(KnowledgeBaseRemoveResponse {
+            success: true,
+        }))
     }
-
-    store.remove(&message.id)?;
-    store.record_remove(&message.id)?;
-    proto(KnowledgeBaseRemoveResponse { success: true })
-}
-
-async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts, Bytes)> {
-    let (parts, body) = request.into_parts();
-    let body = to_bytes(body, usize::MAX)
-        .await
-        .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
-    Ok((parts, body))
 }
 
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn proto(message: impl Message) -> Result<Response<Body>> {
-    let body = message.encode_to_vec();
-    let length = body.len();
-    let mut response = Response::new(Body::from(body));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/proto"),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        length
-            .to_string()
-            .parse()
-            .expect("body length is always a valid header value"),
-    );
-    Ok(response)
+#[cfg(test)]
+mod tests {
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::cursor::routes::KNOWLEDGE_BASE_ADD_PATH;
+
+    struct OfflineUpstream;
+
+    impl KnowledgeUpstream for OfflineUpstream {
+        fn forward_current(&self) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + '_>> {
+            Box::pin(async { None })
+        }
+
+        fn replay_unary<'a>(
+            &'a self,
+            _path: &'static str,
+            _payload: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + 'a>> {
+            Box::pin(async { None })
+        }
+    }
+
+    struct ReplayingUpstream {
+        replayed_paths: Mutex<Vec<&'static str>>,
+        replay_reply: Bytes,
+        forward_reply: Bytes,
+    }
+
+    impl KnowledgeUpstream for ReplayingUpstream {
+        fn forward_current(&self) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + '_>> {
+            let reply = self.forward_reply.clone();
+            Box::pin(async move { Some(reply) })
+        }
+
+        fn replay_unary<'a>(
+            &'a self,
+            path: &'static str,
+            _payload: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + 'a>> {
+            self.replayed_paths.lock().push(path);
+            let reply = self.replay_reply.clone();
+            Box::pin(async move { Some(reply) })
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_crud_and_online_replay_promote_local_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rules");
+        let service = KnowledgeService::with_root(root.clone()).unwrap();
+
+        let KnowledgeOutcome::Local(added) = service
+            .add(
+                &OfflineUpstream,
+                KnowledgeBaseAddRequest {
+                    knowledge: "write concise rust".into(),
+                    title: "rust style".into(),
+                    git_origin: String::new(),
+                    composer_id: None,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected local fallback add");
+        };
+        assert!(added.success);
+        assert!(added.id.starts_with(store::LOCAL_ID_PREFIX));
+
+        let upstream = ReplayingUpstream {
+            replayed_paths: Mutex::new(Vec::new()),
+            replay_reply: Bytes::from(
+                KnowledgeBaseAddResponse {
+                    success: true,
+                    id: "42".into(),
+                }
+                .encode_to_vec(),
+            ),
+            forward_reply: Bytes::from(
+                KnowledgeBaseListResponse {
+                    success: true,
+                    all_results: vec![KnowledgeBaseListItem {
+                        id: "42".into(),
+                        knowledge: "write concise rust".into(),
+                        title: "rust style".into(),
+                        created_at: now(),
+                        is_generated: false,
+                    }],
+                }
+                .encode_to_vec(),
+            ),
+        };
+
+        let outcome = service
+            .list(
+                &upstream,
+                KnowledgeBaseListRequest {
+                    limit: Some(10),
+                    git_origin: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, KnowledgeOutcome::Upstream(_)));
+        assert_eq!(
+            *upstream.replayed_paths.lock(),
+            vec![KNOWLEDGE_BASE_ADD_PATH]
+        );
+        assert!(root.join("42.md").exists());
+        assert!(!root.join(format!("{}.md", added.id)).exists());
+    }
 }

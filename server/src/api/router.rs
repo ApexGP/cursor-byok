@@ -1,7 +1,7 @@
 //! Builds the top-level server router.
 
-use crate::{cursor::transport::TransportRegistry, network::NetworkClients, Result};
+use super::cursor::CursorApiState;
 
-pub fn router(registry: TransportRegistry, clients: NetworkClients) -> Result<axum::Router> {
-    super::cursor::router(registry, clients)
+pub fn router(state: CursorApiState) -> axum::Router {
+    super::cursor::router(state)
 }

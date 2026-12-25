@@ -1,18 +1,16 @@
 //! Read-only, allowlisted extraction from Cursor's `state.vscdb`.
 
-use std::{
-    path::Path,
-    time::{Duration, SystemTime},
-};
+use std::{path::Path, time::Duration};
 
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
 
-use crate::{diagnostics::redact::Redactor, Result};
+use crate::{
+    diagnostics::redact::Redactor,
+    local_app::state_db::{CursorStateDb, APP_USER_KEY},
+    Result,
+};
 
-const APP_USER_KEY: &str =
-    "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
 /// Arrays are capped to keep the report bounded.
 const MAX_IDS: usize = 20;
 
@@ -33,9 +31,13 @@ pub struct CursorStateEvidence {
 
 pub async fn collect_cursor_state_evidence(path: &Path) -> Result<CursorStateEvidence> {
     let redactor = Redactor::new();
+    let exists = tokio::fs::metadata(path)
+        .await
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false);
     let mut evidence = CursorStateEvidence {
-        exists: path.is_file(),
-        backup_age_ms: backup_age_ms(path),
+        exists,
+        backup_age_ms: CursorStateDb::backup_age_ms(path).await,
         ..CursorStateEvidence::default()
     };
     if !evidence.exists {
@@ -43,28 +45,16 @@ pub async fn collect_cursor_state_evidence(path: &Path) -> Result<CursorStateEvi
         return Ok(evidence);
     }
 
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .create_if_missing(false)
-        .busy_timeout(Duration::from_secs(1))
-        .pragma("query_only", "true");
-    let mut connection = match SqliteConnection::connect_with(&options).await {
-        Ok(connection) => connection,
+    let mut db = match CursorStateDb::open_read_only(path, Duration::from_secs(1)).await {
+        Ok(db) => db,
         Err(error) => {
             evidence.error = Some(redactor.redact(&error.to_string()));
             return Ok(evidence);
         }
     };
 
-    let value = match sqlx::query_scalar::<_, Option<String>>(
-        "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = ?",
-    )
-    .bind(APP_USER_KEY)
-    .fetch_optional(&mut connection)
-    .await
-    {
-        Ok(value) => value.flatten(),
+    let value = match db.get_item(APP_USER_KEY).await {
+        Ok(value) => value,
         Err(error) => {
             evidence.error = Some(redactor.redact(&error.to_string()));
             return Ok(evidence);
@@ -146,55 +136,16 @@ fn cap(values: impl Iterator<Item = String>, truncated: &mut bool) -> Vec<String
     values
 }
 
-/// Returns the age of the newest `state.vscdb.cursor-byok.bak*` sibling, in ms.
-fn backup_age_ms(path: &Path) -> Option<i64> {
-    let name = path.file_name()?.to_string_lossy();
-    let parent = path.parent()?;
-    let entries = std::fs::read_dir(parent).ok()?;
-    let mut newest = None;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        if !file_name.starts_with(name.as_ref()) || !file_name.contains(".cursor-byok.bak") {
-            continue;
-        }
-        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
-            continue;
-        };
-        let age = SystemTime::now()
-            .duration_since(modified)
-            .map(|elapsed| elapsed.as_millis() as i64)
-            .unwrap_or(0);
-        newest = Some(newest.map_or(age, |current: i64| current.min(age)));
-    }
-    newest
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, time::Duration};
-
     use serde_json::json;
-    use sqlx::{Connection, SqliteConnection};
 
     use super::*;
+    use crate::local_app::state_db::{ACCESS_TOKEN_KEY, BACKUP_EXTENSION};
 
-    const APP_USER_KEY: &str =
-        "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
     const SECRET: &str = "AUTH-SENTINEL";
 
     async fn seed_cursor_state(path: &Path) {
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .busy_timeout(Duration::from_secs(1));
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
-        )
-        .execute(&mut connection)
-        .await
-        .unwrap();
         let root = json!({
             "availableDefaultModels2": [
                 { "name": "local-model" },
@@ -209,17 +160,10 @@ mod tests {
             "cursorCreds": { "accessToken": SECRET },
             "email": SECRET
         });
-        for (key, value) in [
-            (APP_USER_KEY, root.to_string()),
-            ("cursorAuth/accessToken", SECRET.to_string()),
-        ] {
-            sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-                .bind(key)
-                .bind(value)
-                .execute(&mut connection)
-                .await
-                .unwrap();
-        }
+        let mut session = CursorStateDb::write_session(path, true).await.unwrap();
+        session.stage_item_upsert(APP_USER_KEY, root.to_string());
+        session.stage_item_upsert(ACCESS_TOKEN_KEY, SECRET.to_string());
+        session.commit().await.unwrap();
     }
 
     #[tokio::test]
@@ -255,7 +199,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state.vscdb");
         seed_cursor_state(&path).await;
-        let backup = path.with_extension("vscdb.cursor-byok.bak");
+        let backup = path.with_extension(BACKUP_EXTENSION);
         std::fs::write(&backup, b"backup").unwrap();
 
         let evidence = collect_cursor_state_evidence(&path).await.unwrap();
@@ -279,16 +223,6 @@ mod tests {
     async fn cursor_state_caps_arrays_and_marks_truncation() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state.vscdb");
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&path)
-            .create_if_missing(true);
-        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
-        )
-        .execute(&mut connection)
-        .await
-        .unwrap();
         let ids = (0..25)
             .map(|index| format!("model-{index}"))
             .collect::<Vec<_>>();
@@ -301,12 +235,9 @@ mod tests {
                 "userAddedModels": []
             }
         });
-        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)")
-            .bind(APP_USER_KEY)
-            .bind(root.to_string())
-            .execute(&mut connection)
-            .await
-            .unwrap();
+        let mut session = CursorStateDb::write_session(&path, true).await.unwrap();
+        session.stage_item_upsert(APP_USER_KEY, root.to_string());
+        session.commit().await.unwrap();
 
         let evidence = collect_cursor_state_evidence(&path).await.unwrap();
 

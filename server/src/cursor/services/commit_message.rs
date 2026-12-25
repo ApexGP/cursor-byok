@@ -1,37 +1,24 @@
 //! Generates Git commit messages locally for Cursor's SCM action.
 //!
-//! Cursor sends `aiserver.v1.AiService/WriteGitCommitMessage` with the staged
-//! diffs. Empty commit-settings `model_id` keeps the original behaviour and
-//! forwards the RPC unchanged (直连). A configured local model identifier
-//! answers the request locally: truncated diffs + previous commits form the user
-//! message, the customizable commit prompt is the system prompt, and the raw
-//! completion is cleaned before being returned.
+//! Truncated diffs + previous commits form the user message, the customizable
+//! commit prompt is the system prompt, and the raw completion is cleaned before
+//! being returned.
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use axum::{
-    body::{to_bytes, Body},
-    extract::{Extension, State},
-    http::{header, HeaderValue, Request, Response, StatusCode},
-};
 use futures_util::StreamExt;
-use prost::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    api::cursor::proxy::{self, CursorProxy},
-    cursor::{
-        protocol::{connect, proto::aiserver::v1 as ai},
-        transport::TransportRegistry,
-    },
+    cursor::protocol::proto::aiserver::v1 as ai,
     model::{
         ContentPart, ModelInvocation, ModelRequest, ModelSpec, ProjectedContent, ProjectedMessage,
         PromptSpec, Role,
     },
     provider::{ModelEvent, Provider},
-    store::CommitSettings,
+    store::{CommitSettings, Store},
     Error, Result,
 };
 
@@ -42,76 +29,30 @@ const EXPLICIT_CONTEXT_LIMIT: usize = 20_000;
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const COMMIT_MAX_OUTPUT_TOKENS: u64 = 30_000;
 
-pub async fn write_git_commit_message(
-    State(registry): State<TransportRegistry>,
-    Extension(upstream): Extension<CursorProxy>,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let settings = registry.store().commit_settings().await?;
-    if settings.is_direct() {
-        return forward_direct(&registry, upstream, request).await;
-    }
-    generate_local(&registry, request, settings).await
-}
-
-async fn forward_direct(
-    registry: &TransportRegistry,
-    upstream: CursorProxy,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    let settings = registry.store().tab_settings().await?;
-    match settings.service_url() {
-        Some(service_url) => proxy::forward_to_service(&upstream, request, service_url).await,
-        None => proxy::forward(Extension(upstream), request).await,
-    }
-}
-
-async fn generate_local(
-    registry: &TransportRegistry,
-    request: Request<Body>,
-    settings: CommitSettings,
-) -> Result<Response<Body>> {
-    let (parts, body) = request.into_parts();
-    let connect_timeout_ms = parts
-        .headers
-        .get("connect-timeout-ms")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    tracing::info!(?connect_timeout_ms, "write git commit message received");
-    let body = to_bytes(body, usize::MAX)
-        .await
-        .map_err(|error| Error::Protocol(format!("cannot read request body: {error}")))?;
-    let request: ai::WriteGitCommitMessageRequest = connect::decode_unary(&body)?;
+pub async fn generate_commit_message(
+    store: &Store,
+    provider: Arc<dyn Provider>,
+    settings: &CommitSettings,
+    request: &ai::WriteGitCommitMessageRequest,
+    client_timeout: Option<Duration>,
+) -> Result<ai::WriteGitCommitMessageResponse> {
     let diffs = truncate_diffs(&request.diffs, DIFF_TOTAL_LIMIT, DIFF_SINGLE_LIMIT);
     if diffs.is_empty() {
         return Err(Error::Protocol("diffs are required".into()));
     }
     let model_id = settings.model_id.trim();
-    ensure_configured_model(registry, model_id).await?;
-    let invocation = build_invocation(&settings, model_id, build_user_content(&request, &diffs));
-    let provider = registry.conversations().dependencies().provider.clone();
-    let generated = generate(
-        provider,
-        invocation,
-        connect_timeout_ms.map(Duration::from_millis),
-    )
-    .await?;
+    ensure_configured_model(store, model_id).await?;
+    let invocation = build_invocation(settings, model_id, build_user_content(request, &diffs));
+    let generated = generate(provider, invocation, client_timeout).await?;
     let commit_message = clean_generated_commit_message(&generated);
     if commit_message.is_empty() {
         return Err(Error::Provider("generated commit message is empty".into()));
     }
-    let payload = ai::WriteGitCommitMessageResponse { commit_message }.encode_to_vec();
-    let mut response = Response::new(Body::from(payload));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
-    );
-    Ok(response)
+    Ok(ai::WriteGitCommitMessageResponse { commit_message })
 }
 
-async fn ensure_configured_model(registry: &TransportRegistry, model_id: &str) -> Result<()> {
-    if registry.store().model(model_id).await?.is_some() {
+async fn ensure_configured_model(store: &Store, model_id: &str) -> Result<()> {
+    if store.model(model_id).await?.is_some() {
         return Ok(());
     }
     Err(Error::Provider(format!(
@@ -148,7 +89,7 @@ fn build_invocation(
     }
 }
 
-async fn generate(
+pub async fn generate(
     provider: Arc<dyn Provider>,
     invocation: ModelInvocation,
     client_timeout: Option<Duration>,

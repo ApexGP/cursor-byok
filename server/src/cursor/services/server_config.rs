@@ -1,14 +1,7 @@
 //! Keeps Cursor Agent traffic on the endpoint selected with `agent -e`.
 use std::net::SocketAddr;
 
-use axum::{
-    body::Body,
-    extract::State,
-    http::{header, HeaderValue, Response, StatusCode},
-};
 use prost::Message;
-
-use crate::{cursor::transport::TransportRegistry, Result};
 
 const HTTP2_CONFIG_FORCE_ALL_DISABLED: i32 = 1;
 
@@ -34,15 +27,8 @@ struct ServerConfigResponse {
     cli_sandbox_default_enabled: Option<bool>,
 }
 
-pub async fn get(State(registry): State<TransportRegistry>) -> Result<Response<Body>> {
-    let payload = server_config(registry.web_cache().service_addr()).encode_to_vec();
-    let mut response = Response::new(Body::from(payload));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/proto"),
-    );
-    Ok(response)
+pub fn encode_server_config(service_addr: Option<SocketAddr>) -> Vec<u8> {
+    server_config(service_addr).encode_to_vec()
 }
 
 fn server_config(service_addr: Option<SocketAddr>) -> ServerConfigResponse {
@@ -75,7 +61,9 @@ mod tests {
 
     #[test]
     fn points_the_agent_backend_to_the_local_service() {
-        let config = server_config(Some("127.0.0.1:59112".parse().unwrap()));
+        let addr: SocketAddr = "127.0.0.1:59112".parse().unwrap();
+        let encoded = encode_server_config(Some(addr));
+        let config = ServerConfigResponse::decode(encoded.as_slice()).unwrap();
         let agent = config.agent_url_config.expect("agent url config");
         assert_eq!(agent.agent_url, "http://127.0.0.1:59112");
         assert_eq!(agent.agentn_url, "http://127.0.0.1:59112");

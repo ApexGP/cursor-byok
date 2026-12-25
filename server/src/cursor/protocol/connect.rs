@@ -103,6 +103,45 @@ pub fn decode_unary<M: Message + Default>(body: &[u8]) -> Result<M> {
     Ok(M::decode(body)?)
 }
 
+/// Inspects a unary Connect body and returns `(is_framed, protobuf_payload)`.
+/// Rejects compressed or terminal frames (`flags != 0`) so callers never mutate
+/// opaque bytes.
+pub fn unary_payload(body: &[u8]) -> Result<(bool, &[u8])> {
+    if body.len() < 5 {
+        return Ok((false, body));
+    }
+    let flags = body[0];
+    let length = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+    if length != body.len() - 5 {
+        return Ok((false, body));
+    }
+    if flags != 0 {
+        return Err(Error::Protocol(format!(
+            "cannot process compressed or terminal Connect frame: flags={flags}"
+        )));
+    }
+    Ok((true, &body[5..]))
+}
+
+/// Encodes `message` as a raw protobuf body or a Connect-framed unary message
+/// matching `framed`.
+pub fn encode_unary<M: Message>(message: &M, framed: bool) -> Bytes {
+    encode_unary_payload(message.encode_to_vec(), framed)
+}
+
+/// Wraps raw protobuf `payload` bytes in a Connect unary frame when `framed` is
+/// `true`, or returns them unchanged when `framed` is `false`.
+pub fn encode_unary_payload(payload: Vec<u8>, framed: bool) -> Bytes {
+    if !framed {
+        return Bytes::from(payload);
+    }
+    let mut output = BytesMut::with_capacity(5 + payload.len());
+    output.put_u8(0);
+    output.put_u32(payload.len() as u32);
+    output.extend_from_slice(&payload);
+    output.freeze()
+}
+
 pub fn decode_frames(mut body: &[u8]) -> Result<Vec<(u8, Bytes)>> {
     let mut frames = Vec::new();
     while !body.is_empty() {
@@ -119,4 +158,34 @@ pub fn decode_frames(mut body: &[u8]) -> Result<Vec<(u8, Bytes)>> {
         body = &body[length..];
     }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct SampleMessage {
+        #[prost(string, tag = "1")]
+        value: String,
+    }
+
+    #[test]
+    fn unary_payload_and_encode_unary_round_trip_framed_and_unframed() {
+        let message = SampleMessage {
+            value: "hello-connect".into(),
+        };
+        for framed in [false, true] {
+            let encoded = encode_unary(&message, framed);
+            let (detected_framed, payload) = unary_payload(&encoded).unwrap();
+            assert_eq!(detected_framed, framed);
+            assert_eq!(SampleMessage::decode(payload).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn unary_payload_rejects_compressed_or_terminal_frames() {
+        assert!(unary_payload(&[0x01, 0, 0, 0, 1, 0]).is_err());
+        assert!(unary_payload(&[END_STREAM_FLAG, 0, 0, 0, 2, b'{', b'}']).is_err());
+    }
 }

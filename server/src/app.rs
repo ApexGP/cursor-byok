@@ -5,15 +5,19 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    api,
+    api::{
+        self,
+        cursor::{proxy::CursorProxy, CursorApiState},
+    },
     config::{Config, ConsoleSource},
     control,
     cursor::{
         prompting::{PromptAssets, PromptCompiler},
+        services::{catalog_cache::CatalogCache, knowledge::KnowledgeService},
         transport::TransportRegistry,
     },
     diagnostics::{DiagnosticsConfig, DiagnosticsHub},
-    local_app::CursorHarness,
+    local_app::{CursorHarness, LocalComposerGoalReader, LocalCursorAuth},
     provider::ProviderRouter,
     search::WebCache,
     store::Store,
@@ -72,12 +76,13 @@ impl App {
             config.provider_request_timeout,
             config.provider_stream_idle_timeout,
         ));
-        let registry = TransportRegistry::with_web_cache_and_local_rules(
+        let registry = TransportRegistry::with_composer_goals(
             store.clone(),
             provider.clone(),
             compiler,
             WebCache::managed()?,
-            crate::config::managed_data_dir()?.join("rules"),
+            Some(crate::config::managed_data_dir()?.join("rules")),
+            Arc::new(LocalComposerGoalReader),
         );
         let control = control::ControlService::new(store.clone(), provider, clients.clone())?;
         if let Some(hub) = diagnostics {
@@ -88,7 +93,14 @@ impl App {
         // after the listener is bound, so it always uses the actual service
         // port. Skipping the pre-bind sync avoids writing a stale URL twice.
         let harness = control.cursor_harness().clone();
-        let mut router = api::router(registry.clone(), clients)?;
+        let cursor_state = CursorApiState::new(
+            registry.clone(),
+            CursorProxy::cursor(clients),
+            KnowledgeService::managed()?,
+            CatalogCache::managed()?,
+            Arc::new(LocalCursorAuth),
+        );
+        let mut router = api::router(cursor_state);
         router = match &config.console {
             Some(ConsoleSource::Directory(directory)) => {
                 router.merge(control::web_router(control.clone(), directory))
@@ -164,14 +176,14 @@ impl App {
 
         tokio::select! {
             result = &mut server => {
-                if let Err(error) = harness.disable().await {
-                    tracing::warn!(%error, "failed to disable Cursor harness after server stop");
+                if let Err(error) = harness.shutdown().await {
+                    tracing::warn!(%error, "failed to shut down Cursor harness after server stop");
                 }
                 result?
             },
             () = shutdown.cancelled() => {
-                if let Err(error) = harness.disable().await {
-                    tracing::warn!(%error, "failed to disable Cursor harness during shutdown");
+                if let Err(error) = harness.shutdown().await {
+                    tracing::warn!(%error, "failed to shut down Cursor harness during shutdown");
                 }
                 registry.shutdown().await;
                 match tokio::time::timeout(Duration::from_secs(10), &mut server).await {

@@ -4,17 +4,21 @@ mod fake_provider;
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
 };
 use cursor_server::{
-    api::cursor,
+    api::cursor::{self, proxy::CursorProxy, CursorApiState},
     cursor::{
         prompting::{PromptAssets, PromptCompiler},
         protocol::{connect, proto::aiserver::v1 as ai},
+        services::{
+            auth::DefaultCursorAuthInspector, catalog_cache::CatalogCache,
+            knowledge::KnowledgeService,
+        },
         transport::TransportRegistry,
     },
     model::{ContentPart, ModelConfigInput, ModelType, ProjectedContent, OPENAI_CHAT_ENDPOINT},
@@ -27,6 +31,7 @@ use tower::ServiceExt;
 async fn commit_router(
     store: cursor_server::store::Store,
     provider: fake_provider::FakeProvider,
+    rules_root: PathBuf,
 ) -> axum::Router {
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,7 +41,14 @@ async fn commit_router(
     .unwrap();
     let clients = NetworkClients::new(store.clone());
     let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
-    cursor::router(registry, clients).unwrap()
+    let state = CursorApiState::new(
+        registry,
+        CursorProxy::cursor(clients),
+        KnowledgeService::with_root(rules_root).unwrap(),
+        CatalogCache::in_memory(),
+        Arc::new(DefaultCursorAuthInspector),
+    );
+    cursor::router(state)
 }
 
 fn model_input(model_id: &str) -> ModelConfigInput {
@@ -92,7 +104,7 @@ fn diff_request(diff: &str) -> ai::WriteGitCommitMessageRequest {
 
 #[tokio::test]
 async fn commit_message_is_generated_through_configured_model() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     let created = store
         .create_model(&model_input("qwen/qwen3-flash"))
         .await
@@ -112,7 +124,7 @@ async fn commit_message_is_generated_through_configured_model() {
         ModelEvent::TextEnd,
         ModelEvent::Done(FinishReason::Stop),
     ]);
-    let router = commit_router(store, provider.clone()).await;
+    let router = commit_router(store, provider.clone(), directory.path().join("rules")).await;
 
     let response = post_commit_message(router, diff_request("diff --git a/engine.rs")).await;
 
@@ -139,7 +151,7 @@ async fn commit_message_is_generated_through_configured_model() {
 
 #[tokio::test]
 async fn custom_prompt_and_model_from_commit_settings_are_used() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     let created = store
         .create_model(&model_input("qwen/qwen3-coder"))
         .await
@@ -157,7 +169,7 @@ async fn custom_prompt_and_model_from_commit_settings_are_used() {
         ModelEvent::TextDelta("chore: 清理旧代码".into()),
         ModelEvent::Done(FinishReason::Stop),
     ]);
-    let router = commit_router(store, provider.clone()).await;
+    let router = commit_router(store, provider.clone(), directory.path().join("rules")).await;
 
     let response = post_commit_message(router, diff_request("diff --git a/old.rs")).await;
 
@@ -173,7 +185,7 @@ async fn custom_prompt_and_model_from_commit_settings_are_used() {
 
 #[tokio::test]
 async fn empty_diffs_are_rejected_when_generating() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     let created = store
         .create_model(&model_input("qwen/qwen3-flash"))
         .await
@@ -187,7 +199,7 @@ async fn empty_diffs_are_rejected_when_generating() {
         .await
         .unwrap();
     let provider = fake_provider::FakeProvider::default();
-    let router = commit_router(store, provider).await;
+    let router = commit_router(store, provider, directory.path().join("rules")).await;
 
     let response = post_commit_message(router, ai::WriteGitCommitMessageRequest::default()).await;
 
@@ -199,7 +211,7 @@ async fn empty_diffs_are_rejected_when_generating() {
 
 #[tokio::test]
 async fn tool_call_events_are_rejected() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     let created = store
         .create_model(&model_input("qwen/qwen3-flash"))
         .await
@@ -218,7 +230,7 @@ async fn tool_call_events_are_rejected() {
         call_id: "call-1".into(),
         name: "shell".into(),
     }]);
-    let router = commit_router(store, provider).await;
+    let router = commit_router(store, provider, directory.path().join("rules")).await;
 
     let response = post_commit_message(router, diff_request("diff --git a/x.rs")).await;
 
@@ -230,7 +242,7 @@ async fn tool_call_events_are_rejected() {
 
 #[tokio::test]
 async fn unconfigured_model_is_rejected() {
-    let (_directory, store) = fixtures::temp_store().await;
+    let (directory, store) = fixtures::temp_store().await;
     store
         .set_commit_settings(CommitSettings {
             model_id: "missing-hash".into(),
@@ -240,7 +252,7 @@ async fn unconfigured_model_is_rejected() {
         .await
         .unwrap();
     let provider = fake_provider::FakeProvider::default();
-    let router = commit_router(store, provider).await;
+    let router = commit_router(store, provider, directory.path().join("rules")).await;
 
     let response = post_commit_message(router, diff_request("diff --git a/x.rs")).await;
 
