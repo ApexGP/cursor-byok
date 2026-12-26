@@ -8,10 +8,7 @@ use crate::{
     store::Store,
 };
 
-use super::{
-    CommitBarrier, CommitCause, MessageBatch, MessagesCommitted, RunCommand, RunEvent, RunFailure,
-    RunOutcome, RunPort,
-};
+use super::{commit, CommitCause, MessageBatch, RunCommand, RunEvent, RunOutcome, RunPort};
 
 pub(super) struct ToolRound {
     pub id: ToolRoundId,
@@ -55,17 +52,16 @@ pub(super) async fn execute(
         calls = calls.len(),
         "tool round started"
     );
-    send(
+    commit::emit_committed(
         client,
-        RunEvent::MessagesCommitted(MessagesCommitted {
-            checkpoint_id: checkpoint,
-            tool_round_version: 0,
-            cause: CommitCause::ToolRoundStarted(round_id.clone()),
-            barrier: CommitBarrier::None,
-        }),
+        cancellation,
+        checkpoint,
+        0,
+        CommitCause::ToolRoundStarted(round_id.clone()),
+        false,
     )
     .await?;
-    send(
+    commit::emit(
         client,
         RunEvent::ExecuteToolRound {
             round_id: round_id.clone(),
@@ -113,28 +109,18 @@ pub(super) async fn execute(
                     "tool result committed"
                 );
                 remaining -= 1;
-                let (barrier, ready) = if committed.settled {
-                    let (barrier, ready) = CommitBarrier::before_continue();
-                    (barrier, Some(ready))
-                } else {
-                    (CommitBarrier::None, None)
-                };
-                send(
+                commit::emit_committed(
                     client,
-                    RunEvent::MessagesCommitted(MessagesCommitted {
-                        checkpoint_id: checkpoint,
-                        tool_round_version: committed.tool_round_version,
-                        cause: CommitCause::ToolResult {
-                            call_id,
-                            interrupted: false,
-                        },
-                        barrier,
-                    }),
+                    cancellation,
+                    checkpoint,
+                    committed.tool_round_version,
+                    CommitCause::ToolResult {
+                        call_id,
+                        interrupted: false,
+                    },
+                    committed.settled,
                 )
                 .await?;
-                if let Some(ready) = ready {
-                    super::engine::wait_for_state_ready(ready, cancellation).await?;
-                }
             }
             Some(RunCommand::BreakMessages(messages)) => {
                 for call in calls
@@ -160,28 +146,18 @@ pub(super) async fn execute(
                         .await
                         .map_err(failed)?;
                     checkpoint = committed.checkpoint_id;
-                    let (barrier, ready) = if committed.settled {
-                        let (barrier, ready) = CommitBarrier::before_continue();
-                        (barrier, Some(ready))
-                    } else {
-                        (CommitBarrier::None, None)
-                    };
-                    send(
+                    commit::emit_committed(
                         client,
-                        RunEvent::MessagesCommitted(MessagesCommitted {
-                            checkpoint_id: checkpoint,
-                            tool_round_version: committed.tool_round_version,
-                            cause: CommitCause::ToolResult {
-                                call_id: call.call_id.clone(),
-                                interrupted: true,
-                            },
-                            barrier,
-                        }),
+                        cancellation,
+                        checkpoint,
+                        committed.tool_round_version,
+                        CommitCause::ToolResult {
+                            call_id: call.call_id.clone(),
+                            interrupted: true,
+                        },
+                        committed.settled,
                     )
                     .await?;
-                    if let Some(ready) = ready {
-                        super::engine::wait_for_state_ready(ready, cancellation).await?;
-                    }
                 }
                 checkpoint = super::messages::append_batches(
                     store,
@@ -207,7 +183,7 @@ pub(super) async fn execute(
             }
             Some(RunCommand::InsertMessages(insertion)) => pending_insertions.push(insertion),
             Some(RunCommand::Cancel) => return Err(RunOutcome::Cancelled),
-            None => return Err(client_failure()),
+            None => return Err(commit::client_failure()),
         }
     }
     checkpoint = super::messages::append_batches(
@@ -223,18 +199,6 @@ pub(super) async fn execute(
     Ok(checkpoint)
 }
 
-async fn send(client: &RunPort, event: RunEvent) -> std::result::Result<(), RunOutcome> {
-    client
-        .events
-        .send(event)
-        .await
-        .map_err(|_| client_failure())
-}
-
 fn failed(error: crate::Error) -> RunOutcome {
     RunOutcome::Failed(error.into())
-}
-
-fn client_failure() -> RunOutcome {
-    RunOutcome::Failed(RunFailure::Client("client event channel closed".into()))
 }

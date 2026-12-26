@@ -2,7 +2,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::{CanonicalMessage, MessageContent};
+use crate::{
+    cursor::tools::kind::normalize_tool_key,
+    model::{CanonicalMessage, MessageContent},
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DerivedState {
@@ -33,7 +36,7 @@ pub fn fold_derived_state_from(
                 let Some((name, input)) = calls.get(&result.call_id).cloned() else {
                     continue;
                 };
-                match normalize(&name).as_str() {
+                match normalize_tool_key(&name).as_str() {
                     "todowrite" | "updatetodos" => {
                         state.todos = Some(apply_todo_write(state.todos.take(), input));
                     }
@@ -78,14 +81,6 @@ fn apply_todo_write(current: Option<Value>, mut input: Value) -> Value {
         object.insert("todos".into(), Value::Array(todos));
     }
     input
-}
-
-fn normalize(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]

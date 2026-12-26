@@ -17,6 +17,7 @@ use crate::{
         prompting::PromptCompiler,
         services::observability::CursorTraceService,
     },
+    network::NetworkClients,
     provider::Provider,
     search::WebCache,
     store::Store,
@@ -64,6 +65,7 @@ impl TransportRegistry {
         compiler: PromptCompiler,
         web_cache: WebCache,
     ) -> Self {
+        let clients = NetworkClients::new(store.clone());
         Self::build(
             store,
             provider,
@@ -71,6 +73,7 @@ impl TransportRegistry {
             web_cache,
             None,
             Arc::new(NoopComposerGoalReader),
+            clients,
         )
     }
 
@@ -81,6 +84,7 @@ impl TransportRegistry {
         compiler: PromptCompiler,
         local_rules_dir: std::path::PathBuf,
     ) -> Self {
+        let clients = NetworkClients::new(store.clone());
         Self::build(
             store,
             provider,
@@ -88,6 +92,7 @@ impl TransportRegistry {
             WebCache::default(),
             Some(local_rules_dir),
             Arc::new(NoopComposerGoalReader),
+            clients,
         )
     }
 
@@ -98,6 +103,7 @@ impl TransportRegistry {
         web_cache: WebCache,
         local_rules_dir: std::path::PathBuf,
     ) -> Self {
+        let clients = NetworkClients::new(store.clone());
         Self::build(
             store,
             provider,
@@ -105,6 +111,7 @@ impl TransportRegistry {
             web_cache,
             Some(local_rules_dir),
             Arc::new(NoopComposerGoalReader),
+            clients,
         )
     }
 
@@ -115,6 +122,7 @@ impl TransportRegistry {
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
         composer_goals: Arc<dyn ComposerGoalReader>,
+        clients: NetworkClients,
     ) -> Self {
         Self::build(
             store,
@@ -123,6 +131,7 @@ impl TransportRegistry {
             web_cache,
             local_rules_dir,
             composer_goals,
+            clients,
         )
     }
 
@@ -133,6 +142,7 @@ impl TransportRegistry {
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
         composer_goals: Arc<dyn ComposerGoalReader>,
+        clients: NetworkClients,
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
@@ -148,6 +158,7 @@ impl TransportRegistry {
                     web_cache.clone(),
                     local_rules_dir,
                     composer_goals,
+                    clients,
                 ),
                 store,
                 web_cache,

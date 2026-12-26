@@ -1,13 +1,14 @@
 //! Records provider requests, responses, usage, and timing.
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
 };
 
-use tokio::sync::Mutex;
+use parking_lot::Mutex as SyncMutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     model::{NewLlmCall, Usage},
@@ -71,33 +72,21 @@ impl Drop for CancelOnDrop {
 
 struct Inner {
     store: Store,
-    base_call: NewLlmCall,
+    call_id: String,
+    started: Instant,
     detailed: bool,
-    attempt: Mutex<AttemptState>,
+    chunks: SyncMutex<ChunkState>,
+    flush_gate: AsyncMutex<()>,
     next_generation: AtomicU64,
+    first_valid_response_recorded: AtomicBool,
+    first_text_recorded: AtomicBool,
     finished: AtomicBool,
 }
 
-struct AttemptState {
-    call_id: String,
-    started: Instant,
-    next_chunk: AtomicI64,
-    chunks: ChunkBuffer,
-    first_text_recorded: AtomicBool,
-    first_valid_response_recorded: AtomicBool,
-}
-
-impl AttemptState {
-    fn new(call_id: String) -> Self {
-        Self {
-            call_id,
-            started: Instant::now(),
-            next_chunk: AtomicI64::new(0),
-            chunks: ChunkBuffer::default(),
-            first_text_recorded: AtomicBool::new(false),
-            first_valid_response_recorded: AtomicBool::new(false),
-        }
-    }
+#[derive(Default)]
+struct ChunkState {
+    next_chunk: i64,
+    buffer: ChunkBuffer,
 }
 
 #[derive(Default)]
@@ -106,6 +95,35 @@ struct ChunkBuffer {
     bytes: usize,
     first_chunk_at: Option<Instant>,
     generation: u64,
+}
+
+impl ChunkBuffer {
+    fn take_batch(&mut self) -> Vec<BufferedLlmChunk> {
+        if self.chunks.is_empty() {
+            return Vec::new();
+        }
+        self.bytes = 0;
+        self.first_chunk_at = None;
+        std::mem::take(&mut self.chunks)
+    }
+
+    fn prepend_failed(&mut self, mut failed: Vec<BufferedLlmChunk>) {
+        if failed.is_empty() {
+            return;
+        }
+        let restored_bytes: usize = failed.iter().map(|chunk| chunk.byte_count).sum();
+        let existing = std::mem::take(&mut self.chunks);
+        failed.extend(existing);
+        self.chunks = failed;
+        self.bytes += restored_bytes;
+        self.first_chunk_at.get_or_insert_with(Instant::now);
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+        self.first_chunk_at = None;
+    }
 }
 
 const MAX_BUFFERED_CHUNKS: usize = 32;
@@ -119,10 +137,14 @@ impl CallRecorder {
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
-                base_call: call.clone(),
+                call_id: call.call_id,
+                started: Instant::now(),
                 detailed: call.detailed,
-                attempt: Mutex::new(AttemptState::new(call.call_id.clone())),
+                chunks: SyncMutex::new(ChunkState::default()),
+                flush_gate: AsyncMutex::new(()),
                 next_generation: AtomicU64::new(0),
+                first_valid_response_recorded: AtomicBool::new(false),
+                first_text_recorded: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
             }),
         })
@@ -147,63 +169,74 @@ impl CallRecorder {
         headers: serde_json::Value,
         body: &serde_json::Value,
     ) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
         self.inner
             .store
-            .record_llm_request(&attempt.call_id, &headers, body, self.inner.detailed)
-            .await?;
-        Ok(())
+            .record_llm_request(&self.inner.call_id, &headers, body, self.inner.detailed)
+            .await
     }
 
     pub async fn response_headers(&self, status: u16) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
         self.inner
             .store
-            .record_llm_response_headers(&attempt.call_id, elapsed_ms(attempt.started), status)
+            .record_llm_response_headers(
+                &self.inner.call_id,
+                elapsed_ms(self.inner.started),
+                status,
+            )
             .await
     }
 
     pub async fn response_chunk(&self, data: &[u8]) -> Result<()> {
-        let mut attempt = self.inner.attempt.lock().await;
         if self.is_finished() {
             return Ok(());
         }
-        let seq = attempt.next_chunk.fetch_add(1, Ordering::Relaxed);
-        let schedule_flush = if attempt.chunks.chunks.is_empty() {
-            attempt.chunks.generation = self
-                .inner
-                .next_generation
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1);
-            attempt.chunks.first_chunk_at = Some(Instant::now());
-            Some(attempt.chunks.generation)
-        } else {
-            None
+        let (should_flush, schedule_flush) = {
+            let mut state = self.inner.chunks.lock();
+            if self.is_finished() {
+                return Ok(());
+            }
+            let seq = state.next_chunk;
+            state.next_chunk += 1;
+            let schedule_flush = if state.buffer.chunks.is_empty() {
+                let generation = self
+                    .inner
+                    .next_generation
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                state.buffer.generation = generation;
+                state.buffer.first_chunk_at = Some(Instant::now());
+                Some(generation)
+            } else {
+                None
+            };
+            state.buffer.bytes += data.len();
+            let elapsed = elapsed_ms(self.inner.started);
+            state.buffer.chunks.push(if self.inner.detailed {
+                BufferedLlmChunk::new(seq, elapsed, data)
+            } else {
+                BufferedLlmChunk::metrics(seq, elapsed, data.len())
+            });
+            let expired = state
+                .buffer
+                .first_chunk_at
+                .is_some_and(|started| started.elapsed() >= MAX_BUFFER_AGE);
+            let should_flush = state.buffer.chunks.len() >= MAX_BUFFERED_CHUNKS
+                || state.buffer.bytes >= MAX_BUFFERED_BYTES
+                || expired;
+            (should_flush, schedule_flush)
         };
-        attempt.chunks.bytes += data.len();
-        let elapsed = elapsed_ms(attempt.started);
-        attempt.chunks.chunks.push(if self.inner.detailed {
-            BufferedLlmChunk::new(seq, elapsed, data)
-        } else {
-            BufferedLlmChunk::metrics(seq, elapsed, data.len())
-        });
-        let expired = attempt
-            .chunks
-            .first_chunk_at
-            .is_some_and(|started| started.elapsed() >= MAX_BUFFER_AGE);
-        if attempt.chunks.chunks.len() >= MAX_BUFFERED_CHUNKS
-            || attempt.chunks.bytes >= MAX_BUFFERED_BYTES
-            || expired
-        {
-            self.flush_locked(&mut attempt).await?;
-        }
-        drop(attempt);
-        if let Some(generation) = schedule_flush {
+        if should_flush {
+            self.flush_chunks(None).await?;
+        } else if let Some(generation) = schedule_flush {
             let recorder = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(MAX_BUFFER_AGE).await;
                 if let Err(error) = recorder.flush_generation(generation).await {
-                    tracing::warn!(call_id = recorder.call_id(), %error, "failed to flush LLM response chunks");
+                    tracing::warn!(
+                        call_id = recorder.call_id(),
+                        %error,
+                        "failed to flush LLM response chunks"
+                    );
                 }
             });
         }
@@ -211,9 +244,9 @@ impl CallRecorder {
     }
 
     pub async fn event(&self, event: &ModelEvent) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
         if is_valid_response_event(event)
-            && attempt
+            && self
+                .inner
                 .first_valid_response_recorded
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -221,21 +254,23 @@ impl CallRecorder {
             if let Err(error) = self
                 .inner
                 .store
-                .record_llm_first_valid_response(&attempt.call_id, elapsed_ms(attempt.started))
+                .record_llm_first_valid_response(
+                    &self.inner.call_id,
+                    elapsed_ms(self.inner.started),
+                )
                 .await
             {
-                attempt
+                self.inner
                     .first_valid_response_recorded
                     .store(false, Ordering::Release);
                 return Err(error);
             }
         }
-        drop(attempt);
 
         match event {
             ModelEvent::TextDelta(delta) if !delta.trim().is_empty() => {
-                let attempt = self.inner.attempt.lock().await;
-                if attempt
+                if self
+                    .inner
                     .first_text_recorded
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
@@ -243,10 +278,12 @@ impl CallRecorder {
                     if let Err(error) = self
                         .inner
                         .store
-                        .record_llm_first_text(&attempt.call_id, elapsed_ms(attempt.started))
+                        .record_llm_first_text(&self.inner.call_id, elapsed_ms(self.inner.started))
                         .await
                     {
-                        attempt.first_text_recorded.store(false, Ordering::Release);
+                        self.inner
+                            .first_text_recorded
+                            .store(false, Ordering::Release);
                         return Err(error);
                     }
                 }
@@ -259,10 +296,9 @@ impl CallRecorder {
     }
 
     pub async fn usage(&self, usage: Usage) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
         self.inner
             .store
-            .record_llm_usage(&attempt.call_id, usage)
+            .record_llm_usage(&self.inner.call_id, usage)
             .await
     }
 
@@ -301,62 +337,64 @@ impl CallRecorder {
         if self.is_finished() {
             return Ok(());
         }
-        let mut attempt = self.inner.attempt.lock().await;
+        let _gate = self.inner.flush_gate.lock().await;
         if self.is_finished() {
             return Ok(());
         }
-        self.flush_locked(&mut attempt).await?;
+        self.flush_chunks_with_gate(None).await?;
         self.inner
             .store
             .finish_llm_call(
-                &attempt.call_id,
+                &self.inner.call_id,
                 status,
                 reason,
-                elapsed_ms(attempt.started),
+                elapsed_ms(self.inner.started),
                 error_kind,
                 error_message,
             )
             .await?;
         self.inner.finished.store(true, Ordering::Release);
+        self.inner.chunks.lock().buffer.clear();
         Ok(())
     }
 
     async fn flush_generation(&self, generation: u64) -> Result<()> {
-        let mut attempt = self.inner.attempt.lock().await;
-        if attempt.chunks.generation != generation {
-            return Ok(());
-        }
-        self.flush_locked(&mut attempt).await
+        self.flush_chunks(Some(generation)).await
     }
 
-    async fn flush_locked(&self, attempt: &mut AttemptState) -> Result<()> {
-        let buffer = &mut attempt.chunks;
-        if buffer.chunks.is_empty() {
+    async fn flush_chunks(&self, expected_generation: Option<u64>) -> Result<()> {
+        let _gate = self.inner.flush_gate.lock().await;
+        if self.is_finished() {
             return Ok(());
         }
-        let chunks = std::mem::take(&mut buffer.chunks);
-        buffer.bytes = 0;
-        buffer.first_chunk_at = None;
+        self.flush_chunks_with_gate(expected_generation).await
+    }
+
+    async fn flush_chunks_with_gate(&self, expected_generation: Option<u64>) -> Result<()> {
+        let chunks = {
+            let mut state = self.inner.chunks.lock();
+            if expected_generation.is_some_and(|expected| state.buffer.generation != expected) {
+                return Ok(());
+            }
+            state.buffer.take_batch()
+        };
+        if chunks.is_empty() {
+            return Ok(());
+        }
         if let Err(error) = self
             .inner
             .store
-            .record_llm_chunks(&attempt.call_id, &chunks, self.inner.detailed)
+            .record_llm_chunks(&self.inner.call_id, &chunks, self.inner.detailed)
             .await
         {
-            buffer.bytes = chunks.iter().map(|chunk| chunk.byte_count).sum();
-            buffer.first_chunk_at = Some(Instant::now());
-            buffer.chunks = chunks;
+            self.inner.chunks.lock().buffer.prepend_failed(chunks);
             return Err(error);
         }
         Ok(())
     }
 
-    fn call_id(&self) -> String {
-        self.inner
-            .attempt
-            .try_lock()
-            .map(|attempt| attempt.call_id.clone())
-            .unwrap_or_else(|_| self.inner.base_call.call_id.clone())
+    fn call_id(&self) -> &str {
+        &self.inner.call_id
     }
 }
 
@@ -374,7 +412,7 @@ fn finish_reason(reason: FinishReason) -> &'static str {
 
 fn error_kind(error: &crate::Error) -> &'static str {
     match error {
-        crate::Error::Provider(_) | crate::Error::Http(_) => "provider",
+        crate::Error::Provider { .. } | crate::Error::Http(_) => "provider",
         crate::Error::Cancelled => "cancelled",
         crate::Error::Database(_) | crate::Error::Store(_) => "store",
         _ => "internal",
@@ -389,8 +427,10 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn dropping_an_unfinished_call_guard_marks_the_call_cancelled() {
+    async fn start_test_recorder(
+        call_id: &str,
+        detailed: bool,
+    ) -> (tempfile::TempDir, Store, CallRecorder) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&format!(
             "sqlite://{}",
@@ -398,6 +438,7 @@ mod tests {
         ))
         .await
         .unwrap();
+        store.set_detailed_logging(detailed).await.unwrap();
         let model = store
             .create_model(&ModelConfigInput {
                 sort_order: 0,
@@ -428,7 +469,7 @@ mod tests {
         let recorder = CallRecorder::start(
             store.clone(),
             NewLlmCall {
-                call_id: "cancel-on-drop".into(),
+                call_id: call_id.into(),
                 run_id: "run".into(),
                 conversation_id: "conversation".into(),
                 provider_call_index: 0,
@@ -448,6 +489,12 @@ mod tests {
         )
         .await
         .unwrap();
+        (directory, store, recorder)
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unfinished_call_guard_marks_the_call_cancelled() {
+        let (_directory, store, recorder) = start_test_recorder("cancel-on-drop", false).await;
 
         drop(recorder.cancel_on_drop());
 
@@ -468,5 +515,108 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_response_chunks_flush_in_sequence_order() {
+        let (_directory, store, recorder) = start_test_recorder("concurrent-chunks", true).await;
+        let total_chunks = (MAX_BUFFERED_CHUNKS * 2) + 16;
+        let mut handles = Vec::with_capacity(total_chunks);
+        for index in 0..total_chunks {
+            let recorder = recorder.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = format!("chunk-{index:03}\n");
+                recorder.response_chunk(payload.as_bytes()).await.unwrap();
+                payload.len()
+            }));
+        }
+        let mut expected_bytes = 0usize;
+        for handle in handles {
+            expected_bytes += handle.await.unwrap();
+        }
+        recorder.completed(FinishReason::Stop).await.unwrap();
+
+        let stored = store.llm_call_chunks("concurrent-chunks").await.unwrap();
+        assert_eq!(stored.len(), total_chunks);
+        for (expected_seq, chunk) in stored.iter().enumerate() {
+            assert_eq!(chunk.seq, expected_seq as i64);
+        }
+        let summary = store.llm_call("concurrent-chunks").await.unwrap().unwrap();
+        assert_eq!(summary.status, LLM_CALL_STATUS_COMPLETED);
+        assert_eq!(summary.stream_event_count, total_chunks as i64);
+        assert_eq!(summary.response_bytes, expected_bytes as i64);
+    }
+
+    #[test]
+    fn prepend_failed_restores_batch_ahead_of_newer_chunks() {
+        let mut buffer = ChunkBuffer::default();
+        buffer.chunks.push(BufferedLlmChunk::new(2, 10, b"cc"));
+        buffer.chunks.push(BufferedLlmChunk::new(3, 12, b"ddd"));
+        buffer.bytes = 5;
+
+        buffer.prepend_failed(vec![
+            BufferedLlmChunk::new(0, 1, b"a"),
+            BufferedLlmChunk::new(1, 2, b"bb"),
+        ]);
+
+        let seqs = buffer
+            .chunks
+            .iter()
+            .map(|chunk| chunk.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        assert_eq!(buffer.bytes, 8);
+        assert!(buffer.first_chunk_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn lock_free_ttfr_ttft_and_usage_record_once() {
+        let (_directory, store, recorder) = start_test_recorder("lock-free-metrics", false).await;
+        recorder
+            .request(
+                serde_json::json!({"content-type": "application/json"}),
+                &serde_json::json!({"model": "test-model"}),
+            )
+            .await
+            .unwrap();
+        recorder.response_headers(200).await.unwrap();
+        recorder
+            .event(&ModelEvent::ThinkingDelta("plan".into()))
+            .await
+            .unwrap();
+        recorder
+            .event(&ModelEvent::TextDelta("   ".into()))
+            .await
+            .unwrap();
+        let before_text = store.llm_call("lock-free-metrics").await.unwrap().unwrap();
+        assert!(before_text.ttfr_ms.is_some());
+        assert!(before_text.ttft_ms.is_none());
+
+        recorder
+            .event(&ModelEvent::TextDelta("hello".into()))
+            .await
+            .unwrap();
+        recorder
+            .event(&ModelEvent::Usage(Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(7),
+                total_tokens: Some(19),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        recorder
+            .event(&ModelEvent::Done(FinishReason::Stop))
+            .await
+            .unwrap();
+
+        let summary = store.llm_call("lock-free-metrics").await.unwrap().unwrap();
+        assert_eq!(summary.http_status, Some(200));
+        assert!(summary.ttfb_ms.is_some());
+        assert!(summary.ttfr_ms.is_some());
+        assert!(summary.ttft_ms.is_some());
+        assert_eq!(summary.input_tokens, Some(12));
+        assert_eq!(summary.output_tokens, Some(7));
+        assert_eq!(summary.status, LLM_CALL_STATUS_COMPLETED);
     }
 }

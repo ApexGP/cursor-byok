@@ -1,7 +1,10 @@
 //! Owns conversation-scoped runtime coordination.
 
+mod actor;
 mod command;
 mod delivery;
+mod generation;
+mod goal_loop;
 mod output;
 mod pending;
 mod registry;

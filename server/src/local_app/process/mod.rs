@@ -97,7 +97,7 @@ async fn wait_for_cursor_exit(timeout: Duration) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(Error::Config(
+            return Err(Error::Process(
                 "Cursor did not exit before the backend restart".into(),
             ));
         }

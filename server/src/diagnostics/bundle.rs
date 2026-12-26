@@ -15,7 +15,10 @@ use zip::{
 };
 
 use crate::{
-    diagnostics::{logs::LogTail, report::DiagnosticReport},
+    diagnostics::{
+        logs::LogTail,
+        report::{bundle_report_value, DiagnosticReport},
+    },
     Error, Result,
 };
 
@@ -23,6 +26,11 @@ use crate::{
 pub const MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 /// Bundle/manifest schema version shared with the upload contract.
 pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+const REPORT_ENTRY: &str = "report.json";
+const LOG_TAIL_ENTRY: &str = "logs/tail.log";
+const DATABASE_ENTRY: &str = "evidence/database.json";
+const CURSOR_STATE_ENTRY: &str = "evidence/cursor-state.json";
 
 /// A sealed, in-memory diagnostic zip and its manifest.
 #[derive(Debug, Clone)]
@@ -94,20 +102,25 @@ fn trim_log_tail(log_tail: &mut LogTail) -> bool {
 
 /// Serializes the payload entries and writes one in-memory zip.
 fn seal_zip(report: &DiagnosticReport, log_tail: &LogTail) -> Result<SealedZip> {
-    // `report.json` is the full report; keep its embedded log section aligned
-    // with the tail that is actually sealed into `logs/tail.log`.
-    let mut embedded_report = report.clone();
-    embedded_report.logs = log_tail.clone();
-    let report_json = serde_json::to_vec(&embedded_report)?;
+    // `report.json` carries metadata and file pointers to the sibling evidence
+    // entries so raw log lines and database payloads are never embedded twice.
+    let report_value = bundle_report_value(
+        report,
+        log_tail,
+        LOG_TAIL_ENTRY,
+        DATABASE_ENTRY,
+        CURSOR_STATE_ENTRY,
+    );
+    let report_json = serde_json::to_vec(&report_value)?;
     let database_json = serde_json::to_vec(&report.database.cursor_byok)?;
     let cursor_state_json = serde_json::to_vec(&report.database.cursor_state)?;
     let log_bytes = log_tail_bytes(log_tail);
 
     let payload: [(&str, &[u8]); PAYLOAD_ENTRIES] = [
-        ("report.json", &report_json),
-        ("logs/tail.log", &log_bytes),
-        ("evidence/database.json", &database_json),
-        ("evidence/cursor-state.json", &cursor_state_json),
+        (REPORT_ENTRY, &report_json),
+        (LOG_TAIL_ENTRY, &log_bytes),
+        (DATABASE_ENTRY, &database_json),
+        (CURSOR_STATE_ENTRY, &cursor_state_json),
     ];
     let manifest = manifest_value(report, log_tail, &payload);
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -236,10 +249,13 @@ mod tests {
 
     #[tokio::test]
     async fn bundle_has_manifest_report_and_evidence_entries() {
-        let report = test_report(DiagnosticCode::Sync);
+        let mut report = test_report(DiagnosticCode::Sync);
+        report.database.cursor_byok.llm_calls = vec![json!({"callId": "call-sentinel-db"})];
+        report.database.cursor_state.catalog_ids = vec!["model-sentinel-state".to_string()];
         let mut log_tail = empty_log_tail();
         log_tail.lines = vec!["line one".to_string(), "line two".to_string()];
         log_tail.truncated = true;
+        log_tail.error = Some("tail warning".to_string());
 
         let bundle = build_bundle(&report, &log_tail).await.unwrap();
 
@@ -257,40 +273,56 @@ mod tests {
         assert_eq!(names.len(), 5, "unexpected entries: {names:?}");
         assert_eq!(bundle.sha256, sha256_hex(&bundle.bytes));
 
-        let manifest: Value = serde_json::from_slice(
-            &entries
-                .iter()
-                .find(|(name, _)| name == "manifest.json")
-                .unwrap()
-                .1,
-        )
-        .unwrap();
+        let manifest: Value = serde_json::from_slice(&entry(&entries, "manifest.json")).unwrap();
         assert_eq!(manifest["schemaVersion"], 1);
         assert_eq!(manifest["reportId"], report.report_id);
         assert!(manifest["createdAt"].as_str().is_some());
         assert_eq!(manifest["files"].as_array().unwrap().len(), 4);
 
-        let report_json: Value = serde_json::from_slice(
-            &entries
-                .iter()
-                .find(|(name, _)| name == "report.json")
-                .unwrap()
-                .1,
-        )
-        .unwrap();
-        assert_eq!(report_json["reportId"], report.report_id);
-        assert_eq!(report_json["logs"]["truncated"], true);
+        let report_raw = entry(&entries, "report.json");
+        let report_text = String::from_utf8(report_raw.clone()).unwrap();
+        assert!(
+            !report_text.contains("line one"),
+            "report.json must not embed raw log lines"
+        );
+        assert!(
+            !report_text.contains("call-sentinel-db"),
+            "report.json must not embed raw cursorByok database payload"
+        );
+        assert!(
+            !report_text.contains("model-sentinel-state"),
+            "report.json must not embed raw cursorState payload"
+        );
 
-        let log_text = String::from_utf8(
-            entries
-                .iter()
-                .find(|(name, _)| name == "logs/tail.log")
-                .unwrap()
-                .1
-                .clone(),
-        )
-        .unwrap();
+        let report_json: Value = serde_json::from_slice(&report_raw).unwrap();
+        assert_eq!(report_json["reportId"], report.report_id);
+        assert_eq!(
+            report_json["logs"],
+            json!({
+                "file": "logs/tail.log",
+                "lineCount": 2,
+                "truncated": true,
+                "error": "tail warning",
+            })
+        );
+        assert!(report_json["logs"].get("tail").is_none());
+        assert_eq!(
+            report_json["database"],
+            json!({
+                "cursorByokFile": "evidence/database.json",
+                "cursorStateFile": "evidence/cursor-state.json",
+            })
+        );
+        assert!(report_json["database"].get("cursorByok").is_none());
+        assert!(report_json["database"].get("cursorState").is_none());
+
+        let log_text = String::from_utf8(entry(&entries, "logs/tail.log")).unwrap();
         assert_eq!(log_text, "line one\nline two\n");
+        let database_text = String::from_utf8(entry(&entries, "evidence/database.json")).unwrap();
+        assert!(database_text.contains("call-sentinel-db"));
+        let cursor_state_text =
+            String::from_utf8(entry(&entries, "evidence/cursor-state.json")).unwrap();
+        assert!(cursor_state_text.contains("model-sentinel-state"));
     }
 
     #[tokio::test]
@@ -312,9 +344,9 @@ mod tests {
     #[tokio::test]
     async fn bundle_trims_oversized_logs_until_under_the_cap() {
         let report = test_report(DiagnosticCode::Sync);
-        // Roughly 6 MiB of incompressible text appears twice (report + tail),
+        // Roughly 12 MiB of incompressible text appears once in `logs/tail.log`,
         // so the first seal exceeds 8 MiB and must trigger log trimming.
-        let log_tail = pseudo_random_lines(8, 768 * 1024);
+        let log_tail = pseudo_random_lines(12, 1024 * 1024);
 
         let bundle = build_bundle(&report, &log_tail).await.unwrap();
         assert!(bundle.bytes.len() <= MAX_BUNDLE_BYTES);
@@ -335,15 +367,22 @@ mod tests {
             Some(log_tail.lines.last().unwrap().as_str())
         );
 
-        let report_json: Value = serde_json::from_slice(&entry(&entries, "report.json")).unwrap();
-        assert_eq!(report_json["logs"]["truncated"], true);
-        assert_eq!(
-            report_json["logs"]["tail"],
-            json!(trimmed
-                .iter()
-                .map(|line| line.to_string())
-                .collect::<Vec<_>>())
+        let report_raw = entry(&entries, "report.json");
+        assert!(
+            report_raw.len() < 16 * 1024,
+            "deduplicated report.json should stay compact, got {} bytes",
+            report_raw.len()
         );
+        let report_json: Value = serde_json::from_slice(&report_raw).unwrap();
+        assert_eq!(
+            report_json["logs"],
+            json!({
+                "file": "logs/tail.log",
+                "lineCount": trimmed.len(),
+                "truncated": true,
+            })
+        );
+        assert!(report_json["logs"].get("tail").is_none());
     }
 
     #[tokio::test]

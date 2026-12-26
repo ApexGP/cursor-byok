@@ -1,5 +1,5 @@
 //! Persists canonical Messages and enforces event idempotency.
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Sqlite, Transaction};
 
 use crate::{
     model::{CanonicalMessage, ConversationId},
@@ -78,7 +78,7 @@ impl Store {
         tx: &mut Transaction<'_, Sqlite>,
         checkpoint_id: i64,
     ) -> Result<Vec<CanonicalMessage>> {
-        let rows = sqlx::query(
+        let payloads = sqlx::query_scalar::<_, String>(
             "WITH RECURSIVE lineage(checkpoint_id, parent_checkpoint_id, depth) AS (
                  SELECT checkpoint_id, parent_checkpoint_id, 0
                  FROM conversation_checkpoints WHERE checkpoint_id = ?
@@ -97,8 +97,9 @@ impl Store {
         .bind(checkpoint_id)
         .fetch_all(&mut **tx)
         .await?;
-        rows.into_iter()
-            .map(|row| serde_json::from_str(row.get::<&str, _>(0)).map_err(Into::into))
+        payloads
+            .iter()
+            .map(|payload| serde_json::from_str(payload).map_err(Into::into))
             .collect()
     }
 }

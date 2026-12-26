@@ -4,7 +4,6 @@ mod checkpoints;
 mod conversations;
 mod cursor_traces;
 mod input_anchors;
-mod legacy_config;
 mod llm_calls;
 mod messages;
 mod migrations;

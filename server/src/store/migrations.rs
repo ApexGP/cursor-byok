@@ -465,7 +465,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(checksum_after, checksum_before);
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(versions, (1..=13).collect::<Vec<_>>());
             assert_eq!(checkpoint_table_exists, 1);
             assert_eq!(argument_error_column_exists, 1);
             assert_eq!(config_hash_column_exists, 1);
@@ -601,6 +601,118 @@ mod tests {
                 .unwrap();
         assert_eq!(index_exists, 1);
         assert_eq!(preserved, 1);
+    }
+
+    #[tokio::test]
+    async fn adds_traces_and_runs_indexes_and_preserves_existing_rows() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let historical = migrator_with_line_endings(MigrationLineEndings::Lf);
+        let before_indexes = Migrator {
+            migrations: Cow::Owned(historical.iter().take(12).cloned().collect()),
+            ..Migrator::DEFAULT
+        };
+        before_indexes.run(&pool).await.unwrap();
+
+        let old_index_before: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'runs_conversation_status'
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(old_index_before, 1);
+
+        sqlx::query(
+            "INSERT INTO cursor_run_traces(
+                request_id, conversation_id, route, model_id, status, received_at_ms
+             ) VALUES (
+                'trace-legacy', 'conv-legacy', 'cursor_official', 'claude-sonnet', 'completed', 123456
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO conversations(conversation_id, updated_at_ms)
+             VALUES ('conv-legacy', 123456)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let checkpoint_id = sqlx::query(
+            "INSERT INTO conversation_checkpoints(
+                conversation_id, parent_checkpoint_id, state_digest, created_at_ms
+             ) VALUES ('conv-legacy', NULL, zeroblob(32), 123456)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO runs(
+                run_id, conversation_id, base_checkpoint_id, head_checkpoint_id,
+                run_kind, status, created_at_ms, updated_at_ms
+             ) VALUES (
+                'run-legacy', 'conv-legacy', ?, ?, 'root', 'failed', 123456, 123456
+             )",
+        )
+        .bind(checkpoint_id)
+        .bind(checkpoint_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run(&pool, Path::new("traces-and-runs-indexes.db"))
+            .await
+            .unwrap();
+
+        for expected_index in [
+            "cursor_run_traces_route_received",
+            "runs_conversation_status_updated",
+            "runs_status_updated",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'index' AND name = ?
+                 )",
+            )
+            .bind(expected_index)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "expected index {expected_index} to exist");
+        }
+        let old_index_after: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'runs_conversation_status'
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(old_index_after, 0);
+
+        let preserved_traces: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM cursor_run_traces WHERE request_id = 'trace-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let preserved_runs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE run_id = 'run-legacy'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(preserved_traces, 1);
+        assert_eq!(preserved_runs, 1);
     }
 
     #[test]

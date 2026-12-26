@@ -229,3 +229,30 @@ pub(crate) fn engines() -> Vec<SearchEngine> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::*;
+
+    #[test]
+    fn all_catalog_html_engine_selectors_precompile_without_panic() {
+        let catalog = engines();
+        let html_engines = catalog
+            .iter()
+            .filter_map(|engine| match engine {
+                SearchEngine::Html(engine) => Some(engine),
+                SearchEngine::Json(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(catalog.len(), 23);
+        assert_eq!(html_engines.len(), 18);
+
+        let base = Url::parse("https://example.com/search?q=test").unwrap();
+        for engine in html_engines {
+            assert!(engine.parse("<html><body></body></html>", &base).is_empty());
+        }
+    }
+}

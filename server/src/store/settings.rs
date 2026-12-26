@@ -1,5 +1,5 @@
 //! Persists application settings.
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 
 use crate::Result;
 
@@ -14,6 +14,13 @@ const CURSOR_TAKEOVER_ENABLED_KEY: &str = "cursor_takeover_enabled";
 const PRICING_SETTINGS_KEY: &str = "token_pricing";
 pub(crate) const DEFAULT_MODEL_ID_KEY: &str = "default_model";
 const CURSOR_VERSION_KEY: &str = "cursor_version";
+const DETAILED_LOGGING_KEY: &str = "llm_detailed_logging";
+
+const SELECT_SETTING_SQL: &str = "SELECT value_json FROM service_settings WHERE setting_key = ?";
+const UPSERT_SETTING_SQL: &str =
+    "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?)
+     ON CONFLICT(setting_key) DO UPDATE SET
+     value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms";
 
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
@@ -196,6 +203,18 @@ pub(crate) struct ProxySettingsSecret {
     pub password: String,
 }
 
+impl From<ProxySettingsSecret> for ProxySettings {
+    fn from(settings: ProxySettingsSecret) -> Self {
+        Self {
+            mode: settings.mode,
+            address: settings.address,
+            auth_enabled: settings.auth_enabled,
+            username: settings.username,
+            has_password: !settings.password.is_empty(),
+        }
+    }
+}
+
 /// Reads the persisted outbound proxy row, falling back to "no proxy" when it
 /// no longer parses.
 ///
@@ -213,119 +232,145 @@ fn read_proxy_settings(value: &str) -> ProxySettingsSecret {
 }
 
 impl Store {
+    async fn get_setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let value = sqlx::query_scalar::<_, String>(SELECT_SETTING_SQL)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    async fn get_setting_or<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        default: impl FnOnce() -> T,
+    ) -> Result<T> {
+        Ok(self.get_setting(key).await?.unwrap_or_else(default))
+    }
+
+    async fn put_setting<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
+        let value_json = serde_json::to_string(value)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(UPSERT_SETTING_SQL)
+            .bind(key)
+            .bind(value_json)
+            .bind(now_ms())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn update_setting<T>(
+        &self,
+        key: &str,
+        default: impl FnOnce() -> T,
+        update: impl FnOnce(&mut T) -> Result<()>,
+    ) -> Result<T>
+    where
+        T: DeserializeOwned + Serialize,
+    {
+        self.update_setting_with(
+            key,
+            |raw| match raw {
+                Some(value) => Ok(serde_json::from_str(value)?),
+                None => Ok(default()),
+            },
+            update,
+        )
+        .await
+    }
+
+    async fn update_setting_with<T>(
+        &self,
+        key: &str,
+        decode: impl FnOnce(Option<&str>) -> Result<T>,
+        update: impl FnOnce(&mut T) -> Result<()>,
+    ) -> Result<T>
+    where
+        T: Serialize,
+    {
+        let _write = self.writes.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw = sqlx::query_scalar::<_, String>(SELECT_SETTING_SQL)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let mut value = decode(raw.as_deref())?;
+        update(&mut value)?;
+        let value_json = serde_json::to_string(&value)?;
+        sqlx::query(UPSERT_SETTING_SQL)
+            .bind(key)
+            .bind(value_json)
+            .bind(now_ms())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    pub async fn detailed_logging(&self) -> Result<bool> {
+        self.get_setting_or(DETAILED_LOGGING_KEY, || false).await
+    }
+
+    pub async fn set_detailed_logging(&self, enabled: bool) -> Result<()> {
+        self.put_setting(DETAILED_LOGGING_KEY, &enabled).await
+    }
+
     /// Returns the explicitly persisted default model ID, if any. Callers must
     /// still resolve it against the currently configured models: the model may
     /// have been deleted since the value was written.
     pub async fn default_model_id(&self) -> Result<Option<String>> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(DEFAULT_MODEL_ID_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or(Ok(None))
+        Ok(self
+            .get_setting::<Option<String>>(DEFAULT_MODEL_ID_KEY)
+            .await?
+            .flatten())
     }
 
     pub async fn set_default_model_id(&self, model_id: Option<&str>) -> Result<()> {
         let model_id = model_id.map(str::trim).filter(|value| !value.is_empty());
-        let value_json = serde_json::to_string(&model_id)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?)
-             ON CONFLICT(setting_key) DO UPDATE SET
-             value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(DEFAULT_MODEL_ID_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.put_setting(DEFAULT_MODEL_ID_KEY, &model_id).await
     }
 
     /// Last Cursor version observed while takeover was active. A change means
     /// Cursor's updater relaunched it without `--test-backend-url`.
     pub(crate) async fn cursor_version(&self) -> Result<Option<String>> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(CURSOR_VERSION_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or(Ok(None))
+        Ok(self
+            .get_setting::<Option<String>>(CURSOR_VERSION_KEY)
+            .await?
+            .flatten())
     }
 
     pub(crate) async fn set_cursor_version(&self, version: &str) -> Result<()> {
-        let value_json = serde_json::to_string(version)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?)
-             ON CONFLICT(setting_key) DO UPDATE SET
-             value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(CURSOR_VERSION_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.put_setting(CURSOR_VERSION_KEY, version).await
     }
 
     pub(crate) async fn cursor_takeover_enabled(&self) -> Result<bool> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(CURSOR_TAKEOVER_ENABLED_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or(Ok(true))
+        self.get_setting_or(CURSOR_TAKEOVER_ENABLED_KEY, || true)
+            .await
     }
 
     pub(crate) async fn set_cursor_takeover_enabled(&self, enabled: bool) -> Result<()> {
-        let value_json = serde_json::to_string(&enabled)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(CURSOR_TAKEOVER_ENABLED_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.put_setting(CURSOR_TAKEOVER_ENABLED_KEY, &enabled)
+            .await
     }
 
     pub(crate) async fn proxy_settings_secret(&self) -> Result<ProxySettingsSecret> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(PROXY_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
+        let value = sqlx::query_scalar::<_, String>(SELECT_SETTING_SQL)
+            .bind(PROXY_SETTINGS_KEY)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(value
             .as_deref()
             .map_or_else(ProxySettingsSecret::default, read_proxy_settings))
     }
 
     pub async fn proxy_settings(&self) -> Result<ProxySettings> {
-        let settings = self.proxy_settings_secret().await?;
-        Ok(ProxySettings {
-            mode: settings.mode,
-            address: settings.address,
-            auth_enabled: settings.auth_enabled,
-            username: settings.username,
-            has_password: !settings.password.is_empty(),
-        })
+        Ok(self.proxy_settings_secret().await?.into())
     }
 
     pub async fn set_proxy_settings(&self, input: ProxySettingsInput) -> Result<ProxySettings> {
-        let existing = self.proxy_settings_secret().await?;
         let address = input.address.trim().to_owned();
         if input.mode.is_custom() {
             let parsed = url::Url::parse(&address)
@@ -337,42 +382,37 @@ impl Store {
             }
             reqwest::Proxy::all(&address)?;
         }
-        let password = if input.auth_enabled {
-            input
-                .password
-                .filter(|password| !password.is_empty())
-                .unwrap_or(existing.password)
-        } else {
-            String::new()
-        };
-        let settings = ProxySettingsSecret {
-            mode: input.mode,
-            address,
-            auth_enabled: input.auth_enabled,
-            username: input.username.trim().to_owned(),
-            password,
-        };
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-            .bind(PROXY_SETTINGS_KEY)
-            .bind(value_json)
-            .bind(now_ms())
-            .execute(&self.pool)
+        let username = input.username.trim().to_owned();
+        let saved = self
+            .update_setting_with(
+                PROXY_SETTINGS_KEY,
+                |raw| Ok(raw.map_or_else(ProxySettingsSecret::default, read_proxy_settings)),
+                |existing| {
+                    let password = if input.auth_enabled {
+                        input
+                            .password
+                            .filter(|password| !password.is_empty())
+                            .unwrap_or_else(|| std::mem::take(&mut existing.password))
+                    } else {
+                        String::new()
+                    };
+                    *existing = ProxySettingsSecret {
+                        mode: input.mode,
+                        address,
+                        auth_enabled: input.auth_enabled,
+                        username,
+                        password,
+                    };
+                    Ok(())
+                },
+            )
             .await?;
-        self.proxy_settings().await
+        Ok(saved.into())
     }
 
     pub async fn tab_settings(&self) -> Result<TabSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(TAB_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(TabSettings::default()))
+        self.get_setting_or(TAB_SETTINGS_KEY, TabSettings::default)
+            .await
     }
 
     pub async fn set_tab_settings(&self, mut settings: TabSettings) -> Result<TabSettings> {
@@ -395,91 +435,49 @@ impl Store {
                 ));
             }
         }
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-            .bind(TAB_SETTINGS_KEY)
-            .bind(value_json)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await?;
+        self.put_setting(TAB_SETTINGS_KEY, &settings).await?;
         Ok(settings)
     }
 
     pub async fn port_settings(&self) -> Result<PortSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(PORT_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(PortSettings::default()))
+        self.get_setting_or(PORT_SETTINGS_KEY, PortSettings::default)
+            .await
     }
 
     pub async fn set_port_settings(&self, settings: PortSettings) -> Result<()> {
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(PORT_SETTINGS_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.put_setting(PORT_SETTINGS_KEY, &settings).await
     }
 
     pub async fn set_service_port(&self, port: u16) -> Result<()> {
-        let mut settings = self.port_settings().await?;
-        settings.service_port = port;
-        self.set_port_settings(settings).await
-    }
-
-    pub async fn set_proxy_port(&self, port: u16) -> Result<()> {
-        let mut settings = self.port_settings().await?;
-        settings.proxy_port = port;
-        self.set_port_settings(settings).await
-    }
-
-    pub async fn desktop_settings(&self) -> Result<DesktopSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(DESKTOP_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(DesktopSettings::default()))
-    }
-
-    pub async fn set_desktop_settings(&self, settings: DesktopSettings) -> Result<()> {
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(DESKTOP_SETTINGS_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
+        self.update_setting(PORT_SETTINGS_KEY, PortSettings::default, |settings| {
+            settings.service_port = port;
+            Ok(())
+        })
         .await?;
         Ok(())
     }
 
-    pub async fn commit_settings(&self) -> Result<CommitSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(COMMIT_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
+    pub async fn set_proxy_port(&self, port: u16) -> Result<()> {
+        self.update_setting(PORT_SETTINGS_KEY, PortSettings::default, |settings| {
+            settings.proxy_port = port;
+            Ok(())
+        })
         .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(CommitSettings::default()))
+        Ok(())
+    }
+
+    pub async fn desktop_settings(&self) -> Result<DesktopSettings> {
+        self.get_setting_or(DESKTOP_SETTINGS_KEY, DesktopSettings::default)
+            .await
+    }
+
+    pub async fn set_desktop_settings(&self, settings: DesktopSettings) -> Result<()> {
+        self.put_setting(DESKTOP_SETTINGS_KEY, &settings).await
+    }
+
+    pub async fn commit_settings(&self) -> Result<CommitSettings> {
+        self.get_setting_or(COMMIT_SETTINGS_KEY, CommitSettings::default)
+            .await
     }
 
     pub async fn set_commit_settings(&self, settings: CommitSettings) -> Result<CommitSettings> {
@@ -488,45 +486,20 @@ impl Store {
             prompt: settings.prompt.trim().to_owned(),
             prompt_locale: settings.prompt_locale,
         };
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(COMMIT_SETTINGS_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
+        self.put_setting(COMMIT_SETTINGS_KEY, &settings).await?;
         Ok(settings)
     }
 
     pub async fn pricing_settings(&self) -> Result<TokenPricingSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(PRICING_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(TokenPricingSettings::default()))
+        self.get_setting_or(PRICING_SETTINGS_KEY, TokenPricingSettings::default)
+            .await
     }
 
     pub async fn set_pricing_settings(
         &self,
         settings: TokenPricingSettings,
     ) -> Result<TokenPricingSettings> {
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(PRICING_SETTINGS_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
+        self.put_setting(PRICING_SETTINGS_KEY, &settings).await?;
         Ok(settings)
     }
 }
@@ -534,9 +507,10 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::{
-        read_proxy_settings, CommitPromptLocale, CommitSettings, ProxyMode, ProxySettingsInput,
-        ProxySettingsSecret, Store, TokenPricingSettings, DEFAULT_COMMIT_PROMPT_EN_US,
-        DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
+        read_proxy_settings, CommitPromptLocale, CommitSettings, PortSettings, ProxyMode,
+        ProxySettingsInput, ProxySettingsSecret, Store, TokenPricingSettings,
+        DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN, DETAILED_LOGGING_KEY,
+        PROXY_SETTINGS_KEY,
     };
 
     /// The `outbound_proxy` row exactly as builds before the `system` -> `default`
@@ -697,5 +671,98 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn detailed_logging_defaults_to_false_when_row_is_missing_and_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        sqlx::query("DELETE FROM service_settings WHERE setting_key = ?")
+            .bind(DETAILED_LOGGING_KEY)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(!store.detailed_logging().await.unwrap());
+
+        store.set_detailed_logging(true).await.unwrap();
+        assert!(store.detailed_logging().await.unwrap());
+
+        store.set_detailed_logging(false).await.unwrap();
+        assert!(!store.detailed_logging().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_port_updates_preserve_each_other_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        let (service_res, proxy_res) =
+            tokio::join!(store.set_service_port(18080), store.set_proxy_port(17890));
+        service_res.unwrap();
+        proxy_res.unwrap();
+
+        assert_eq!(
+            store.port_settings().await.unwrap(),
+            PortSettings {
+                proxy_port: 17890,
+                service_port: 18080,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn set_proxy_settings_preserves_and_clears_password_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        let saved = store
+            .set_proxy_settings(ProxySettingsInput {
+                mode: ProxyMode::Custom,
+                address: "http://127.0.0.1:7890".into(),
+                auth_enabled: true,
+                username: "alice".into(),
+                password: Some("secret".into()),
+            })
+            .await
+            .unwrap();
+        assert!(saved.has_password);
+
+        let kept = store
+            .set_proxy_settings(ProxySettingsInput {
+                mode: ProxyMode::Custom,
+                address: "http://127.0.0.1:7891".into(),
+                auth_enabled: true,
+                username: "alice".into(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert!(kept.has_password);
+        assert_eq!(
+            store.proxy_settings_secret().await.unwrap().password,
+            "secret"
+        );
+
+        let cleared = store
+            .set_proxy_settings(ProxySettingsInput {
+                mode: ProxyMode::Custom,
+                address: "http://127.0.0.1:7891".into(),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert!(!cleared.has_password);
+        assert!(store
+            .proxy_settings_secret()
+            .await
+            .unwrap()
+            .password
+            .is_empty());
     }
 }

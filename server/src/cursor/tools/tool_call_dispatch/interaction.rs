@@ -8,8 +8,9 @@ use crate::{
     Error, Result,
 };
 
-use super::{normalized, InteractionContinuation, ToolStart};
+use super::{InteractionContinuation, ToolStart};
 use crate::cursor::tools::{
+    kind::{BuiltinTool, SEARCH_TERM_KEYS},
     runtime::{CursorToolRuntime, PendingInteraction},
     tool_call_result::{self as result, ToolResultSender},
 };
@@ -29,7 +30,8 @@ pub(super) async fn resume(
     pending: PendingInteraction,
     response: &pb::InteractionResponse,
 ) -> Result<InteractionContinuation> {
-    if normalized(&pending.call.name) == "websearch"
+    let kind = BuiltinTool::parse(&pending.call.name);
+    if kind == Some(BuiltinTool::WebSearch)
         && matches!(
             response.result.as_ref(),
             Some(pb::interaction_response::Result::WebSearchRequestResponse(
@@ -42,7 +44,7 @@ pub(super) async fn resume(
         start_web_search(results.clone(), search.clone(), pending)?;
         return Ok(InteractionContinuation::Pending);
     }
-    if normalized(&pending.call.name) == "webfetch"
+    if kind == Some(BuiltinTool::WebFetch)
         && matches!(
             response.result.as_ref(),
             Some(pb::interaction_response::Result::WebFetchRequestResponse(
@@ -89,7 +91,7 @@ fn start_web_search(
     pending: PendingInteraction,
 ) -> Result<()> {
     // Claude Code 习惯的 query 作为 search_term 的别名兼容。
-    let query = ["search_term", "query"]
+    let query = SEARCH_TERM_KEYS
         .iter()
         .find_map(|name| {
             pending

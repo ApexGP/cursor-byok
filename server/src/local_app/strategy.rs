@@ -119,13 +119,12 @@ impl BackendStrategy {
 }
 
 pub fn is_managed_local_backend(url: &str) -> bool {
-    [
-        "http://127.0.0.1:",
-        "http://localhost:",
-        "https://localhost:",
-    ]
-    .iter()
-    .any(|prefix| url.starts_with(prefix))
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.port().is_some()
+        && crate::network::is_loopback_url(&parsed)
 }
 
 #[cfg(test)]
@@ -156,8 +155,15 @@ mod tests {
     #[test]
     fn recognizes_only_managed_local_backend_urls() {
         assert!(is_managed_local_backend("http://127.0.0.1:59112"));
+        assert!(is_managed_local_backend("http://127.0.0.2:59112"));
         assert!(is_managed_local_backend("http://localhost:59112"));
+        assert!(is_managed_local_backend("http://localhost.:59112"));
         assert!(is_managed_local_backend("https://localhost:8000"));
+        assert!(is_managed_local_backend("http://[::1]:59112"));
+        assert!(is_managed_local_backend("https://[::1]:8443"));
+        assert!(!is_managed_local_backend("http://127.0.0.1"));
+        assert!(!is_managed_local_backend("http://[::1]"));
+        assert!(!is_managed_local_backend("ws://127.0.0.1:59112"));
         assert!(!is_managed_local_backend("https://api2.cursor.sh"));
         assert!(!is_managed_local_backend(
             "https://127.0.0.1.example.com:59112"

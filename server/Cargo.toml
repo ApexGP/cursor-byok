@@ -47,6 +47,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 similar = "2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+tempfile = "3"
 thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time", "net"] }
@@ -65,11 +66,10 @@ protoc-bin-vendored = "3"
 
 [dev-dependencies]
 flate2 = "1"
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration = "0.7"

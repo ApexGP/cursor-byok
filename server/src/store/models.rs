@@ -65,7 +65,7 @@ impl Store {
         }
         let now = now_ms();
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for (model_id, hash, input) in &normalized {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM model_configs WHERE config_hash = ?)",
@@ -78,44 +78,16 @@ impl Store {
             }
             insert_model(&mut transaction, model_id, hash, input, now).await?;
         }
-        transaction.commit().await?;
-
         let mut saved = Vec::with_capacity(normalized.len());
-        for (model_id, _, _) in normalized {
+        for (model_id, _, _) in &normalized {
             saved.push(
-                self.model(&model_id)
+                fetch_model_tx(&mut transaction, model_id)
                     .await?
                     .expect("inserted model must exist"),
             );
         }
-        Ok(saved)
-    }
-
-    pub(super) async fn create_models_if_missing(
-        &self,
-        inputs: &[ModelConfigInput],
-    ) -> Result<usize> {
-        let mut normalized = Vec::with_capacity(inputs.len());
-        let mut hashes = HashSet::with_capacity(inputs.len());
-        for input in inputs {
-            let input = normalize_model_input(input)?;
-            let hash = config_hash(&input)?;
-            if hashes.insert(hash.clone()) {
-                normalized.push((new_model_identity(), hash, input));
-            }
-        }
-        let now = now_ms();
-        let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
-        let mut inserted = 0;
-        for (model_id, hash, input) in &normalized {
-            inserted += usize::from(
-                insert_model_with_conflict(&mut transaction, model_id, hash, input, now, true)
-                    .await?,
-            );
-        }
         transaction.commit().await?;
-        Ok(inserted)
+        Ok(saved)
     }
 
     pub async fn update_model(
@@ -123,20 +95,24 @@ impl Store {
         current_hash: &str,
         input: &ModelConfigInput,
     ) -> Result<ModelConfig> {
-        let current = self
-            .model(current_hash)
-            .await?
-            .ok_or_else(|| Error::RunNotFound(format!("model {current_hash}")))?;
         let input = normalize_model_input(input)?;
         let next_hash = config_hash(&input)?;
         let now = now_ms();
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM model_configs WHERE model_hash = ?)")
+                .bind(current_hash)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if !exists {
+            return Err(Error::NotFound(format!("model {current_hash}")));
+        }
         let duplicate: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM model_configs WHERE config_hash = ? AND model_hash != ?)",
         )
         .bind(&next_hash)
-        .bind(&current.model_hash)
+        .bind(current_hash)
         .fetch_one(&mut *transaction)
         .await?;
         if duplicate {
@@ -181,18 +157,18 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() != 1 {
-            return Err(Error::RunNotFound(format!("model {current_hash}")));
+            return Err(Error::NotFound(format!("model {current_hash}")));
         }
-        transaction.commit().await?;
-        Ok(self
-            .model(&current.model_hash)
+        let updated = fetch_model_tx(&mut transaction, current_hash)
             .await?
-            .expect("updated model must exist"))
+            .expect("updated model must exist");
+        transaction.commit().await?;
+        Ok(updated)
     }
 
     pub async fn delete_model(&self, hash: &str) -> Result<()> {
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE llm_calls SET model_hash = NULL WHERE model_hash = ?")
             .bind(hash)
             .execute(&mut *transaction)
@@ -202,7 +178,7 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         if result.rows_affected() != 1 {
-            return Err(Error::RunNotFound(format!("model {hash}")));
+            return Err(Error::NotFound(format!("model {hash}")));
         }
         sqlx::query(
             "UPDATE service_settings SET value_json = 'null', updated_at_ms = ?
@@ -218,19 +194,11 @@ impl Store {
     }
 
     pub async fn reorder_models(&self, model_hashes: &[String]) -> Result<Vec<ModelConfig>> {
-        let current = self.models().await?;
-        let current_hashes = current
-            .iter()
-            .map(|model| model.model_hash.as_str())
-            .collect::<HashSet<_>>();
         let requested_hashes = model_hashes
             .iter()
             .map(String::as_str)
             .collect::<HashSet<_>>();
-        if model_hashes.len() != current.len()
-            || requested_hashes.len() != current.len()
-            || requested_hashes != current_hashes
-        {
+        if requested_hashes.len() != model_hashes.len() {
             return Err(Error::Config(
                 "model configuration changed; refresh and try sorting again".into(),
             ));
@@ -238,7 +206,20 @@ impl Store {
 
         let now = now_ms();
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current_hashes: Vec<String> =
+            sqlx::query_scalar("SELECT model_hash FROM model_configs")
+                .fetch_all(&mut *transaction)
+                .await?;
+        let current_set = current_hashes
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        if model_hashes.len() != current_hashes.len() || requested_hashes != current_set {
+            return Err(Error::Config(
+                "model configuration changed; refresh and try sorting again".into(),
+            ));
+        }
         for (index, hash) in model_hashes.iter().enumerate() {
             sqlx::query(
                 "UPDATE model_configs SET sort_order = ?, updated_at_ms = ? WHERE model_hash = ?",
@@ -249,9 +230,34 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         }
+        let reordered = fetch_models_tx(&mut transaction).await?;
         transaction.commit().await?;
-        self.models().await
+        Ok(reordered)
     }
+}
+
+async fn fetch_models_tx(transaction: &mut Transaction<'_, Sqlite>) -> Result<Vec<ModelConfig>> {
+    let query =
+        format!("SELECT {MODEL_COLUMNS} FROM model_configs ORDER BY sort_order, display_name");
+    sqlx::query(&query)
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .map(model_from_row)
+        .collect()
+}
+
+async fn fetch_model_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    hash: &str,
+) -> Result<Option<ModelConfig>> {
+    let query = format!("SELECT {MODEL_COLUMNS} FROM model_configs WHERE model_hash = ?");
+    sqlx::query(&query)
+        .bind(hash)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .map(model_from_row)
+        .transpose()
 }
 
 async fn insert_model(
@@ -261,19 +267,7 @@ async fn insert_model(
     input: &ModelConfigInput,
     now: i64,
 ) -> Result<()> {
-    insert_model_with_conflict(transaction, model_id, config_hash, input, now, false).await?;
-    Ok(())
-}
-
-async fn insert_model_with_conflict(
-    transaction: &mut Transaction<'_, Sqlite>,
-    model_id: &str,
-    config_hash: &str,
-    input: &ModelConfigInput,
-    now: i64,
-    ignore_existing: bool,
-) -> Result<bool> {
-    let mut statement = String::from(
+    sqlx::query(
         r#"INSERT INTO model_configs(
             model_hash, sort_order, display_name, group_name, model_type, base_url, use_full_url, api_key, tooltip_data,
             model_id, reasoning_effort, openai_endpoint, openai_extra_params_enabled,
@@ -282,40 +276,36 @@ async fn insert_model_with_conflict(
             max_completion_tokens, anthropic_max_tokens, anthropic_thinking_effort,
             thinking_budget_tokens, config_hash, created_at_ms, updated_at_ms
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-    );
-    if ignore_existing {
-        statement.push_str(" ON CONFLICT(config_hash) DO NOTHING");
-    }
-    let result = sqlx::query(&statement)
-        .bind(model_id)
-        .bind(input.sort_order)
-        .bind(&input.display_name)
-        .bind(&input.group_name)
-        .bind(input.model_type.as_str())
-        .bind(&input.base_url)
-        .bind(input.use_full_url)
-        .bind(&input.api_key)
-        .bind(&input.tooltip_data)
-        .bind(&input.model_id)
-        .bind(&input.reasoning_effort)
-        .bind(&input.openai_endpoint)
-        .bind(input.openai_extra_params_enabled)
-        .bind(serde_json::to_string(&input.openai_extra_params)?)
-        .bind(input.custom_headers_enabled)
-        .bind(serde_json::to_string(&input.custom_headers)?)
-        .bind(input.anthropic_extra_params_enabled)
-        .bind(serde_json::to_string(&input.anthropic_extra_params)?)
-        .bind(input.context_window_tokens.map(to_i64).transpose()?)
-        .bind(input.max_completion_tokens.map(to_i64).transpose()?)
-        .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
-        .bind(&input.anthropic_thinking_effort)
-        .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
-        .bind(config_hash)
-        .bind(now)
-        .bind(now)
-        .execute(&mut **transaction)
-        .await?;
-    Ok(result.rows_affected() == 1)
+    )
+    .bind(model_id)
+    .bind(input.sort_order)
+    .bind(&input.display_name)
+    .bind(&input.group_name)
+    .bind(input.model_type.as_str())
+    .bind(&input.base_url)
+    .bind(input.use_full_url)
+    .bind(&input.api_key)
+    .bind(&input.tooltip_data)
+    .bind(&input.model_id)
+    .bind(&input.reasoning_effort)
+    .bind(&input.openai_endpoint)
+    .bind(input.openai_extra_params_enabled)
+    .bind(serde_json::to_string(&input.openai_extra_params)?)
+    .bind(input.custom_headers_enabled)
+    .bind(serde_json::to_string(&input.custom_headers)?)
+    .bind(input.anthropic_extra_params_enabled)
+    .bind(serde_json::to_string(&input.anthropic_extra_params)?)
+    .bind(input.context_window_tokens.map(to_i64).transpose()?)
+    .bind(input.max_completion_tokens.map(to_i64).transpose()?)
+    .bind(input.anthropic_max_tokens.map(to_i64).transpose()?)
+    .bind(&input.anthropic_thinking_effort)
+    .bind(input.thinking_budget_tokens.map(to_i64).transpose()?)
+    .bind(config_hash)
+    .bind(now)
+    .bind(now)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
 }
 
 fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig> {
@@ -488,5 +478,66 @@ mod tests {
 
         store.delete_model(&model.model_hash).await.unwrap();
         assert_eq!(store.default_model_id().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn update_model_returns_not_found_for_unknown_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let err = store
+            .update_model("missing-hash", &model_input(None))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn reorder_models_validates_set_equality_and_updates_sort_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let first = store.create_model(&model_input(None)).await.unwrap();
+        let mut second_input = model_input(None);
+        second_input.model_id = "second-model".into();
+        let second = store.create_model(&second_input).await.unwrap();
+
+        assert!(matches!(
+            store
+                .reorder_models(&[first.model_hash.clone(), first.model_hash.clone()])
+                .await,
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            store
+                .reorder_models(std::slice::from_ref(&first.model_hash))
+                .await,
+            Err(Error::Config(_))
+        ));
+
+        let reordered = store
+            .reorder_models(&[second.model_hash.clone(), first.model_hash.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            reordered
+                .iter()
+                .map(|model| (model.model_hash.as_str(), model.sort_order))
+                .collect::<Vec<_>>(),
+            vec![
+                (second.model_hash.as_str(), 1),
+                (first.model_hash.as_str(), 2),
+            ]
+        );
     }
 }

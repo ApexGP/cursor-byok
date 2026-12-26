@@ -18,7 +18,7 @@ mod tests {
 
     fn failure(retryable: bool) -> ModelCycleFailure {
         ModelCycleFailure {
-            failure: RunFailure::Provider("failed".into()),
+            failure: RunFailure::provider("failed"),
             partial_text: String::new(),
             partial_reasoning: String::new(),
             usage: None,

@@ -104,9 +104,7 @@ pub async fn dismiss(
     Path(report_id): Path<String>,
 ) -> Result<StatusCode> {
     let hub = hub(&service)?;
-    hub.dismiss(&report_id)
-        .await
-        .map_err(|_| not_found(&report_id))?;
+    hub.dismiss(&report_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -144,5 +142,5 @@ fn hub(service: &ControlService) -> Result<&std::sync::Arc<crate::diagnostics::D
 }
 
 fn not_found(report_id: &str) -> Error {
-    Error::RunNotFound(format!("diagnostic report {report_id}"))
+    Error::NotFound(format!("diagnostic report {report_id}"))
 }

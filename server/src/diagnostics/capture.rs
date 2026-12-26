@@ -12,7 +12,7 @@ use crate::{
 /// Maps a terminal Run failure to its stable diagnostic code.
 pub fn code_for_run_failure(failure: &RunFailure) -> DiagnosticCode {
     match failure {
-        RunFailure::Provider(_) => DiagnosticCode::ProviderRetry,
+        RunFailure::Provider { .. } => DiagnosticCode::ProviderRetry,
         RunFailure::Store(_) => DiagnosticCode::Database,
         RunFailure::Protocol(_) | RunFailure::Client(_) => DiagnosticCode::Run,
     }
@@ -36,10 +36,10 @@ pub fn build_run_failure_event(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    if matches!(failure, RunFailure::Provider(_)) {
-        let (provider_type, http_status) = parse_provider_error_details(&message);
+    if let RunFailure::Provider { http_status, .. } = failure {
+        let (provider_type, parsed_status) = parse_provider_error_details(&message);
         context.provider_type = provider_type.map(str::to_owned);
-        context.http_status = http_status;
+        context.http_status = (*http_status).or(parsed_status);
     }
     DiagnosticEvent::new(code, summary("Agent run failed", &message))
         .with_error(failure.category(), message)
@@ -84,9 +84,10 @@ pub fn capture_run_outcome(
     if let RunOutcome::Failed(failure) = outcome {
         let event =
             build_run_failure_event(run_id, conversation_id, request_id, model_hash, failure);
+        let http_status = failure.provider_http_status().or(event.context.http_status);
         if event.code == DiagnosticCode::ProviderRetry
             && is_ignorable_provider_error(
-                event.context.http_status,
+                http_status,
                 event.error_message.as_deref().unwrap_or(&event.summary),
             )
         {
@@ -111,7 +112,7 @@ pub fn capture_process_error(operation: &str, error: &Error) {
 fn failure_message(failure: &RunFailure) -> String {
     match failure {
         RunFailure::Protocol(message)
-        | RunFailure::Provider(message)
+        | RunFailure::Provider { message, .. }
         | RunFailure::Store(message)
         | RunFailure::Client(message) => message.clone(),
     }
@@ -135,7 +136,7 @@ mod tests {
     #[test]
     fn run_failures_map_to_stable_codes() {
         assert_eq!(
-            code_for_run_failure(&RunFailure::Provider("x".into())).as_str(),
+            code_for_run_failure(&RunFailure::provider("x")).as_str(),
             "CB-PROVIDER-001"
         );
         assert_eq!(
@@ -159,7 +160,7 @@ mod tests {
             "conversation-1",
             Some("request-1"),
             Some("model-hash-1"),
-            &RunFailure::Provider("OpenAI Responses 500 Internal Server Error: boom".into()),
+            &RunFailure::provider("OpenAI Responses 500 Internal Server Error: boom"),
         );
         assert_eq!(event.code.as_str(), "CB-PROVIDER-001");
         assert_eq!(event.context.run_id.as_deref(), Some("run-1"));
@@ -178,6 +179,22 @@ mod tests {
     }
 
     #[test]
+    fn run_event_prefers_structured_http_status_over_text_fallback() {
+        let event = build_run_failure_event(
+            "run-2",
+            "conversation-2",
+            None,
+            None,
+            &RunFailure::provider_with_status(429, "custom gateway message without status"),
+        );
+        assert_eq!(event.context.http_status, Some(429));
+        assert!(is_ignorable_provider_error(
+            event.context.http_status,
+            event.error_message.as_deref().unwrap_or("")
+        ));
+    }
+
+    #[test]
     fn sync_and_process_events_carry_operation_context() {
         let sync = build_sync_error_event(&Error::Store("database is locked".into()), true, true);
         assert_eq!(sync.code.as_str(), "CB-SYNC-001");
@@ -186,7 +203,7 @@ mod tests {
 
         let process = build_process_error_event(
             "restart_cursor",
-            &Error::Config("Cursor did not exit".into()),
+            &Error::Process("Cursor did not exit".into()),
         );
         assert_eq!(process.code.as_str(), "CB-CURSOR-001");
         assert_eq!(process.context.operation, "restart_cursor");

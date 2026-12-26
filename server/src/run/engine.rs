@@ -1,23 +1,21 @@
 //! Executes one Run across model cycles, Tool rounds, and message commits.
-use std::collections::HashSet;
+
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     model::{
-        CanonicalMessage, MessageContent, Origin, PreparedRun, Role, RunAction, ToolRoundAssistant,
-        ToolRoundId, Usage,
+        CanonicalMessage, CheckpointId, MessageContent, ModelRequest, Origin, PreparedRun,
+        ProjectedMessage, Role, RunAction, ToolRoundAssistant, ToolRoundId, Usage,
     },
     provider::Provider,
     store::{ContextUsageAnchor, RunStatus, Store},
 };
 
 use super::{
-    consume_model_cycle,
-    model_retry::{should_retry, MODEL_RETRY_DELAY},
-    CommitBarrier, CommitCause, MessagesCommitted, RunCommand, RunEvent, RunFailure, RunOutcome,
-    RunPort,
+    attempt, commit, compaction, history, messages, tool_round, CommitCause, MessageBatch,
+    ModelCycleResult, RunEvent, RunFailure, RunOutcome, RunPort,
 };
 
 pub struct RunEngine {
@@ -30,6 +28,30 @@ pub struct RunEngine {
 /// finished (for example after a cancelled follow-up).
 const CONTINUE_MESSAGE_ID: &str = "runtime:continue";
 const CONTINUE_INSTRUCTION: &str = "Continue from where you left off.";
+
+struct RunState {
+    checkpoint: CheckpointId,
+    context_usage_anchor: Option<ContextUsageAnchor>,
+    usage: Option<Usage>,
+    overflow_compacted: bool,
+}
+
+impl RunState {
+    fn new(checkpoint: CheckpointId) -> Self {
+        Self {
+            checkpoint,
+            context_usage_anchor: None,
+            usage: None,
+            overflow_compacted: false,
+        }
+    }
+}
+
+struct CompletedCycle {
+    provider_call_index: u64,
+    cycle: ModelCycleResult,
+    pending_insertions: Vec<MessageBatch>,
+}
 
 impl RunEngine {
     pub fn new(store: Store, provider: Arc<dyn Provider>) -> Self {
@@ -50,31 +72,15 @@ impl RunEngine {
             let outcome = client
                 .take_abort_failure()
                 .map_or(RunOutcome::Cancelled, RunOutcome::Failed);
-            crate::diagnostics::capture_run_outcome(
-                &prepared.run_id.to_string(),
-                &prepared.conversation_id.to_string(),
-                prepared.cursor_request_id.as_deref(),
-                Some(prepared.model.model_id.as_str()),
-                &outcome,
-            );
-            client.phase.finish();
-            let _ = client.events.send(RunEvent::Ended(outcome.clone())).await;
+            let outcome = finalize_outcome(&prepared, &client, outcome).await;
             tracing::info!(outcome = ?outcome, "Run stopped before claim");
             return outcome;
         }
         let claimed = match self.store.claim_run(&prepared).await {
             Ok(claimed) => claimed,
             Err(error) => {
-                let outcome = RunOutcome::Failed(error.into());
-                crate::diagnostics::capture_run_outcome(
-                    &prepared.run_id.to_string(),
-                    &prepared.conversation_id.to_string(),
-                    prepared.cursor_request_id.as_deref(),
-                    Some(prepared.model.model_id.as_str()),
-                    &outcome,
-                );
-                client.phase.finish();
-                let _ = client.events.send(RunEvent::Ended(outcome.clone())).await;
+                let outcome =
+                    finalize_outcome(&prepared, &client, RunOutcome::Failed(error.into())).await;
                 tracing::info!(outcome = ?outcome, "Run claim failed");
                 return outcome;
             }
@@ -102,7 +108,7 @@ impl RunEngine {
             RunOutcome::Cancelled => (RunStatus::Cancelled, None),
             RunOutcome::Failed(failure) => (
                 RunStatus::Failed,
-                Some((failure.category(), failure_message(failure))),
+                Some((failure.category(), commit::failure_message(failure))),
             ),
         };
         let failure_ref = failure
@@ -115,15 +121,7 @@ impl RunEngine {
         {
             tracing::error!(run_id = %prepared.run_id, %error, "failed to persist Run outcome");
         }
-        crate::diagnostics::capture_run_outcome(
-            &prepared.run_id.to_string(),
-            &prepared.conversation_id.to_string(),
-            prepared.cursor_request_id.as_deref(),
-            Some(prepared.model.model_id.as_str()),
-            &outcome,
-        );
-        client.phase.finish();
-        let _ = client.events.send(RunEvent::Ended(outcome.clone())).await;
+        let outcome = finalize_outcome(&prepared, &client, outcome).await;
         tracing::info!(outcome = ?outcome, usage = ?usage, "Run ended");
         outcome
     }
@@ -131,82 +129,54 @@ impl RunEngine {
     async fn run_claimed(
         &self,
         prepared: &PreparedRun,
-        mut checkpoint: crate::model::CheckpointId,
+        checkpoint: CheckpointId,
         client: &mut RunPort,
         cancellation: &CancellationToken,
     ) -> (RunOutcome, Option<Usage>) {
-        let mut usage = None;
+        let mut state = RunState::new(checkpoint);
+        let outcome = match self
+            .execute_claimed(prepared, client, cancellation, &mut state)
+            .await
+        {
+            Ok(()) => RunOutcome::Completed,
+            Err(outcome) => outcome,
+        };
+        (outcome, state.usage)
+    }
+
+    async fn execute_claimed(
+        &self,
+        prepared: &PreparedRun,
+        client: &mut RunPort,
+        cancellation: &CancellationToken,
+        state: &mut RunState,
+    ) -> std::result::Result<(), RunOutcome> {
         if cancellation.is_cancelled() {
-            return (RunOutcome::Cancelled, usage);
+            return Err(RunOutcome::Cancelled);
         }
-        let mut context_usage_anchor = match self
+        state.context_usage_anchor = self
             .store
             .latest_context_usage(prepared.conversation_id.as_str())
             .await
-        {
-            Ok(anchor) => anchor,
-            Err(error) => return (RunOutcome::Failed(error.into()), usage),
-        };
+            .map_err(failed)?;
         tracing::info!(
-            checkpoint_id = checkpoint.0,
+            checkpoint_id = state.checkpoint.0,
             "Run claimed conversation ownership"
         );
-        if !prepared.initial_messages.is_empty() {
-            let mut changed = false;
-            for message in &prepared.initial_messages {
-                if cancellation.is_cancelled() {
-                    return (RunOutcome::Cancelled, usage);
-                }
-                match self
-                    .store
-                    .append_message_once(
-                        &prepared.conversation_id,
-                        &prepared.run_id,
-                        checkpoint,
-                        message,
-                    )
-                    .await
-                {
-                    Ok((next, inserted)) => {
-                        checkpoint = next;
-                        changed |= inserted;
-                    }
-                    Err(error) => return (RunOutcome::Failed(error.into()), usage),
-                }
-            }
-            if changed {
-                let (barrier, ready) = CommitBarrier::before_continue();
-                if emit(
-                    client,
-                    RunEvent::MessagesCommitted(MessagesCommitted {
-                        checkpoint_id: checkpoint,
-                        tool_round_version: 0,
-                        cause: CommitCause::InitialMessages,
-                        barrier,
-                    }),
-                )
-                .await
-                .is_err()
-                {
-                    return (client_failure(), usage);
-                }
-                if let Err(outcome) = wait_for_state_ready(ready, cancellation).await {
-                    return (outcome, usage);
-                }
-            }
-        }
+        self.commit_initial_messages(prepared, client, cancellation, state)
+            .await?;
 
         if let RunAction::Resume {
             pending_tool_round: Some(round),
         } = &prepared.action
         {
-            checkpoint = match super::tool_round::execute(
+            state.checkpoint = tool_round::execute(
                 &self.store,
                 prepared,
                 client,
                 cancellation,
-                checkpoint,
-                super::tool_round::ToolRound {
+                state.checkpoint,
+                tool_round::ToolRound {
                     id: ToolRoundId::new(format!("{}:round:resume", prepared.run_id)),
                     assistant: round.assistant.clone(),
                     calls: round.calls.clone(),
@@ -214,822 +184,367 @@ impl RunEngine {
                 },
                 Vec::new(),
             )
-            .await
-            {
-                Ok(checkpoint) => checkpoint,
-                Err(outcome) => return (outcome, usage),
-            };
+            .await?;
         }
 
         // A provider refusal for an over-limit prompt triggers one compaction
         // per run. A second refusal after compacting means the current input
         // itself does not fit, and compacting again would only destroy history.
-        let mut overflow_compacted = false;
         'model: loop {
             if cancellation.is_cancelled() {
-                return (RunOutcome::Cancelled, usage);
+                return Err(RunOutcome::Cancelled);
             }
-            let messages = match self.store.load_checkpoint_messages(checkpoint).await {
-                Ok(messages) => messages,
-                Err(error) => return (RunOutcome::Failed(error.into()), usage),
-            };
-            let history = match crate::model::project_messages(&messages) {
-                Ok(history) => history,
-                Err(error) => return (RunOutcome::Failed(error.into()), usage),
-            };
+            let checkpoint_messages = self
+                .store
+                .load_checkpoint_messages(state.checkpoint)
+                .await
+                .map_err(failed)?;
+            let mut projected_history =
+                crate::model::project_messages(&checkpoint_messages).map_err(failed)?;
             let compaction_estimate = (prepared.action != RunAction::Compact)
                 .then(|| {
-                    super::compaction::compaction_estimate(prepared, &history, context_usage_anchor)
+                    compaction::compaction_estimate(
+                        prepared,
+                        &projected_history,
+                        state.context_usage_anchor,
+                    )
                 })
                 .flatten();
             if let Some(estimated_tokens) = compaction_estimate {
-                if emit(
+                commit::emit(
                     client,
-                    RunEvent::UsageSnapshot(context_usage_snapshot(estimated_tokens)),
+                    RunEvent::UsageSnapshot(compaction::context_usage_snapshot(estimated_tokens)),
                 )
-                .await
-                .is_err()
-                {
-                    return (client_failure(), usage);
-                }
-                match self
-                    .auto_compact(prepared, checkpoint, &messages, client, cancellation)
-                    .await
-                {
-                    Ok((next_checkpoint, compaction_usage)) => {
-                        checkpoint = next_checkpoint;
-                        context_usage_anchor = None;
-                        if let Some(compaction_usage) = compaction_usage {
-                            accumulate_usage(&mut usage, compaction_usage);
-                        }
-                        continue 'model;
-                    }
-                    Err(outcome) => return (outcome, usage),
-                }
+                .await?;
+                self.run_auto_compaction(
+                    prepared,
+                    &checkpoint_messages,
+                    client,
+                    cancellation,
+                    state,
+                )
+                .await?;
+                continue 'model;
             }
             if cancellation.is_cancelled() {
-                return (RunOutcome::Cancelled, usage);
+                return Err(RunOutcome::Cancelled);
             }
-            let provider_call_index = match self.store.begin_provider_call(&prepared.run_id).await {
-                Ok(index) => index,
-                Err(error) => return (RunOutcome::Failed(error.into()), usage),
-            };
+            let provider_call_index = self
+                .store
+                .begin_provider_call(&prepared.run_id)
+                .await
+                .map_err(failed)?;
             tracing::debug!(
                 provider_call_index,
-                checkpoint_id = checkpoint.0,
+                checkpoint_id = state.checkpoint.0,
                 "starting model call"
             );
-            let mut history = history;
-            if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
-                return (RunOutcome::Failed(error.into()), usage);
-            }
+            hydrate_tool_images(&self.store, &mut projected_history)
+                .await
+                .map_err(failed)?;
             // The usage anchor counts persisted messages only; a transient
             // tail is provider-visible but never committed.
-            let anchored_messages = history.len();
-            let history = if prepared.action == RunAction::Compact {
-                super::history::user_terminated(
-                    history,
-                    "compaction:instruction",
-                    super::compaction::INSTRUCTIONS,
-                )
-            } else {
-                super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
-            };
-            let request = crate::model::ModelRequest {
+            let anchored_messages = projected_history.len();
+            let request = ModelRequest {
                 prompt: prepared.prompt.clone(),
                 model: prepared.model.clone(),
-                history,
+                history: terminate_history(
+                    prepared.action == RunAction::Compact,
+                    projected_history,
+                ),
             };
-            let mut retries = 0_u32;
-            let mut pending_insertions = Vec::new();
-            let cycle = 'attempt: loop {
-                let call_id = if retries == 0 {
-                    format!("{}:{provider_call_index}", prepared.run_id)
-                } else {
-                    format!("{}:{provider_call_index}:retry-{retries}", prepared.run_id)
-                };
-                let invocation = crate::model::ModelInvocation {
-                    call_id,
-                    run_id: prepared.run_id.to_string(),
-                    conversation_id: prepared.conversation_id.to_string(),
+
+            let completed = match attempt::execute(
+                attempt::AttemptParams {
+                    store: &self.store,
+                    provider: self.provider.as_ref(),
+                    prepared,
+                    checkpoint: state.checkpoint,
                     provider_call_index,
-                    request: request.clone(),
-                };
-                let cycle_cancellation = cancellation.child_token();
-                let cycle_events = client.events.clone();
-                let cycle = consume_model_cycle(
-                    self.provider.stream(invocation, cycle_cancellation.clone()),
-                    &cycle_events,
-                    &cycle_cancellation,
-                );
-                tokio::pin!(cycle);
-                let cycle = loop {
-                    tokio::select! {
-                        biased;
-                        command = client.commands.recv() => {
-                            let interruption = match command {
-                                Some(RunCommand::InsertMessages(insertion)) => {
-                                    pending_insertions.push(insertion);
-                                    continue;
-                                }
-                                Some(RunCommand::BreakMessages(messages)) => messages,
-                                Some(RunCommand::Cancel) => {
-                                    cycle_cancellation.cancel();
-                                    let _ = cycle.await;
-                                    let _ = emit(client, RunEvent::CycleInterrupted).await;
-                                    return (RunOutcome::Cancelled, usage);
-                                }
-                                Some(RunCommand::ToolResult(_)) => {
-                                    cycle_cancellation.cancel();
-                                    let _ = cycle.await;
-                                    let _ = emit(client, RunEvent::CycleInterrupted).await;
-                                    return (
-                                        RunOutcome::Failed(RunFailure::Protocol(
-                                            "received a tool result while the model was running".into(),
-                                        )),
-                                        usage,
-                                    );
-                                }
-                                None => {
-                                    cycle_cancellation.cancel();
-                                    let _ = cycle.await;
-                                    let _ = emit(client, RunEvent::CycleInterrupted).await;
-                                    return (client_failure(), usage);
-                                }
-                            };
-                            cycle_cancellation.cancel();
-                            let interrupted = cycle.await;
-                            match interrupted {
-                                Ok(cycle) => {
-                                    if let Some(cycle_usage) = cycle.usage {
-                                        update_context_usage_anchor(
-                                            &mut context_usage_anchor,
-                                            cycle_usage,
-                                            anchored_messages,
-                                        );
-                                        accumulate_usage(&mut usage, cycle_usage);
-                                    }
-                                }
-                                Err(failure) => {
-                                    if let Some(cycle_usage) = failure.usage {
-                                        update_context_usage_anchor(
-                                            &mut context_usage_anchor,
-                                            cycle_usage,
-                                            anchored_messages,
-                                        );
-                                        accumulate_usage(&mut usage, cycle_usage);
-                                    }
-                                }
-                            }
-                            if emit(client, RunEvent::CycleInterrupted).await.is_err() {
-                                return (client_failure(), usage);
-                            }
-                            if cancellation.is_cancelled() {
-                                return (RunOutcome::Cancelled, usage);
-                            }
-                            checkpoint = match super::messages::append_batches(
-                                &self.store,
-                                prepared,
-                                client,
-                                cancellation,
-                                checkpoint,
-                                std::mem::take(&mut pending_insertions),
-                            )
-                            .await
-                            {
-                                Ok((checkpoint, _)) => checkpoint,
-                                Err(outcome) => return (outcome, usage),
-                            };
-                            checkpoint = match super::messages::append_batches(
-                                &self.store,
-                                prepared,
-                                client,
-                                cancellation,
-                                checkpoint,
-                                vec![interruption],
-                            )
-                            .await
-                            {
-                                Ok((checkpoint, _)) => checkpoint,
-                                Err(outcome) => return (outcome, usage),
-                            };
-                            continue 'model;
-                        },
-                        result = &mut cycle => break result,
-                    }
-                };
-                match cycle {
-                    Ok(cycle) => break 'attempt cycle,
-                    Err(cycle_failure) => {
-                        cycle_cancellation.cancel();
-                        if let Some(cycle_usage) = cycle_failure.usage {
-                            update_context_usage_anchor(
-                                &mut context_usage_anchor,
-                                cycle_usage,
-                                anchored_messages,
-                            );
-                            accumulate_usage(&mut usage, cycle_usage);
-                        }
-                        if cancellation.is_cancelled() {
-                            let _ = emit(client, RunEvent::CycleInterrupted).await;
-                            return (RunOutcome::Cancelled, usage);
-                        }
-                        // The estimate that cleared the compaction check can
-                        // still land over the real limit: it trails the
-                        // provider's own count by whatever the request adds
-                        // after the anchor was taken. The provider is the
-                        // authority, so treat its refusal as the trigger the
-                        // estimate missed. Without this a conversation that
-                        // crosses the line is wedged: every retry rebuilds the
-                        // same prompt and gets the same refusal.
-                        if !overflow_compacted
-                            && prepared.action != RunAction::Compact
-                            && matches!(&cycle_failure.failure, RunFailure::Provider(message)
-                                if super::compaction::is_context_overflow(message))
-                        {
-                            tracing::warn!(
-                                provider_call_index,
-                                checkpoint_id = checkpoint.0,
-                                "provider rejected the prompt as over-limit; compacting and retrying"
-                            );
-                            overflow_compacted = true;
-                            checkpoint = match super::messages::append_batches(
-                                &self.store,
-                                prepared,
-                                client,
-                                cancellation,
-                                checkpoint,
-                                std::mem::take(&mut pending_insertions),
-                            )
-                            .await
-                            {
-                                Ok((checkpoint, _)) => checkpoint,
-                                Err(outcome) => return (outcome, usage),
-                            };
-                            let messages =
-                                match self.store.load_checkpoint_messages(checkpoint).await {
-                                    Ok(messages) => messages,
-                                    Err(error) => return (RunOutcome::Failed(error.into()), usage),
-                                };
-                            match self
-                                .auto_compact(prepared, checkpoint, &messages, client, cancellation)
-                                .await
-                            {
-                                Ok((next_checkpoint, compaction_usage)) => {
-                                    checkpoint = next_checkpoint;
-                                    context_usage_anchor = None;
-                                    if let Some(compaction_usage) = compaction_usage {
-                                        accumulate_usage(&mut usage, compaction_usage);
-                                    }
-                                    continue 'model;
-                                }
-                                Err(outcome) => return (outcome, usage),
-                            }
-                        }
-                        if !should_retry(&cycle_failure, retries) {
-                            return (RunOutcome::Failed(cycle_failure.failure), usage);
-                        }
-                        retries += 1;
-                        let message = failure_message(&cycle_failure.failure);
-                        tracing::warn!(
-                            provider_call_index,
-                            retries,
-                            max_retries = super::model_retry::MAX_MODEL_RETRIES,
-                            delay_ms = MODEL_RETRY_DELAY.as_millis() as u64,
-                            %message,
-                            checkpoint_id = checkpoint.0,
-                            "model attempt failed; retrying from current checkpoint"
-                        );
-                        if emit(
-                            client,
-                            RunEvent::ModelAttemptFailed {
-                                attempt: retries,
-                                message,
-                            },
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return (client_failure(), usage);
-                        }
-
-                        let delay = tokio::time::sleep(MODEL_RETRY_DELAY);
-                        tokio::pin!(delay);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                command = client.commands.recv() => {
-                                    let interruption = match command {
-                                        Some(RunCommand::InsertMessages(insertion)) => {
-                                            pending_insertions.push(insertion);
-                                            continue;
-                                        }
-                                        Some(RunCommand::BreakMessages(messages)) => messages,
-                                        Some(RunCommand::Cancel) => {
-                                            let _ = emit(client, RunEvent::CycleInterrupted).await;
-                                            return (RunOutcome::Cancelled, usage);
-                                        }
-                                        Some(RunCommand::ToolResult(_)) => {
-                                            return (
-                                                RunOutcome::Failed(RunFailure::Protocol(
-                                                    "received a tool result while waiting to retry the model".into(),
-                                                )),
-                                                usage,
-                                            );
-                                        }
-                                        None => return (client_failure(), usage),
-                                    };
-                                    if emit(client, RunEvent::CycleInterrupted).await.is_err() {
-                                        return (client_failure(), usage);
-                                    }
-                                    if cancellation.is_cancelled() {
-                                        return (RunOutcome::Cancelled, usage);
-                                    }
-                                    checkpoint = match super::messages::append_batches(
-                                        &self.store,
-                                        prepared,
-                                        client,
-                                        cancellation,
-                                        checkpoint,
-                                        std::mem::take(&mut pending_insertions),
-                                    )
-                                    .await
-                                    {
-                                        Ok((checkpoint, _)) => checkpoint,
-                                        Err(outcome) => return (outcome, usage),
-                                    };
-                                    checkpoint = match super::messages::append_batches(
-                                        &self.store,
-                                        prepared,
-                                        client,
-                                        cancellation,
-                                        checkpoint,
-                                        vec![interruption],
-                                    )
-                                    .await
-                                    {
-                                        Ok((checkpoint, _)) => checkpoint,
-                                        Err(outcome) => return (outcome, usage),
-                                    };
-                                    continue 'model;
-                                }
-                                _ = cancellation.cancelled() => {
-                                    let _ = emit(client, RunEvent::CycleInterrupted).await;
-                                    return (RunOutcome::Cancelled, usage);
-                                }
-                                _ = &mut delay => break,
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(cycle_usage) = cycle.usage {
-                update_context_usage_anchor(
-                    &mut context_usage_anchor,
-                    cycle_usage,
+                    request,
                     anchored_messages,
-                );
-                accumulate_usage(&mut usage, cycle_usage);
-            }
-            if cancellation.is_cancelled() {
-                let _ = emit(client, RunEvent::CycleInterrupted).await;
-                return (RunOutcome::Cancelled, usage);
-            }
-
-            if prepared.action == RunAction::Compact {
-                if !cycle.calls.is_empty() {
-                    return (
-                        RunOutcome::Failed(RunFailure::Protocol(
-                            "compaction model returned tool calls".into(),
-                        )),
-                        usage,
-                    );
-                }
-                let summary = cycle.text.trim().to_string();
-                if summary.is_empty() {
-                    return (
-                        RunOutcome::Failed(RunFailure::Protocol(
-                            "compaction model returned an empty summary".into(),
-                        )),
-                        usage,
-                    );
-                }
-                let event_id = format!("summary:{}", prepared.run_id);
-                let summary_message = CanonicalMessage {
-                    message_id: format!("runtime:{event_id}"),
-                    role: Role::User,
-                    origin: Origin::Runtime,
-                    content: MessageContent::Parts {
-                        parts: vec![crate::model::ContentPart::Text {
-                            text: format!(
-                                "<conversation_summary>\n{summary}\n</conversation_summary>"
-                            ),
-                        }],
-                    },
-                    runtime_event_id: Some(event_id),
-                };
-                checkpoint = match self
-                    .store
-                    .replace_checkpoint(
-                        &prepared.conversation_id,
-                        &prepared.run_id,
-                        checkpoint,
-                        &[summary_message],
-                    )
-                    .await
-                {
-                    Ok(checkpoint) => checkpoint,
-                    Err(error) => return (RunOutcome::Failed(error.into()), usage),
-                };
-                if !pending_insertions.is_empty() {
-                    checkpoint = match super::messages::append_batches(
-                        &self.store,
-                        prepared,
-                        client,
-                        cancellation,
-                        checkpoint,
-                        pending_insertions,
-                    )
-                    .await
-                    {
-                        Ok((next, _)) => next,
-                        Err(outcome) => return (outcome, usage),
-                    };
-                }
-                client.phase.begin_finalizing();
-                let closing_insertions = match super::messages::drain_accepted(client) {
-                    Ok(insertions) => insertions,
-                    Err(outcome) => return (outcome, usage),
-                };
-                if !closing_insertions.is_empty() {
-                    checkpoint = match super::messages::append_batches(
-                        &self.store,
-                        prepared,
-                        client,
-                        cancellation,
-                        checkpoint,
-                        closing_insertions,
-                    )
-                    .await
-                    {
-                        Ok((next, _)) => next,
-                        Err(outcome) => return (outcome, usage),
-                    };
-                }
-                let (barrier, ready) = CommitBarrier::before_continue();
-                if emit(
-                    client,
-                    RunEvent::MessagesCommitted(MessagesCommitted {
-                        checkpoint_id: checkpoint,
-                        tool_round_version: 0,
-                        cause: CommitCause::Compaction { summary },
-                        barrier,
-                    }),
-                )
-                .await
-                .is_err()
-                {
-                    return (client_failure(), usage);
-                }
-                if let Err(outcome) = wait_for_state_ready(ready, cancellation).await {
-                    return (outcome, usage);
-                }
-                return (RunOutcome::Completed, usage);
-            }
-
-            if cycle.calls.is_empty() {
-                let assistant = CanonicalMessage {
-                    message_id: format!("{}:assistant:{provider_call_index}", prepared.run_id),
-                    role: Role::Assistant,
-                    origin: Origin::Assistant,
-                    content: MessageContent::Assistant {
-                        text: cycle.text,
-                        thinking: cycle.reasoning,
-                        tool_round_id: None,
-                        replay_state: cycle.replay_state,
-                        tool_calls: Vec::new(),
-                    },
-                    runtime_event_id: None,
-                };
-                checkpoint = match self
-                    .store
-                    .append_checkpoint(
-                        &prepared.conversation_id,
-                        &prepared.run_id,
-                        checkpoint,
-                        &[assistant],
-                    )
-                    .await
-                {
-                    Ok(checkpoint) => checkpoint,
-                    Err(error) => return (RunOutcome::Failed(error.into()), usage),
-                };
-                if !pending_insertions.is_empty() {
-                    let inserted = match super::messages::append_batches(
-                        &self.store,
-                        prepared,
-                        client,
-                        cancellation,
-                        checkpoint,
-                        pending_insertions,
-                    )
-                    .await
-                    {
-                        Ok((next, inserted)) => {
-                            checkpoint = next;
-                            inserted
-                        }
-                        Err(outcome) => return (outcome, usage),
-                    };
-                    if inserted {
-                        continue 'model;
-                    }
-                }
-                client.phase.begin_finalizing();
-                let closing_insertions = match super::messages::drain_accepted(client) {
-                    Ok(insertions) => insertions,
-                    Err(outcome) => return (outcome, usage),
-                };
-                if !closing_insertions.is_empty() {
-                    checkpoint = match super::messages::append_batches(
-                        &self.store,
-                        prepared,
-                        client,
-                        cancellation,
-                        checkpoint,
-                        closing_insertions,
-                    )
-                    .await
-                    {
-                        Ok((next, _)) => next,
-                        Err(outcome) => return (outcome, usage),
-                    };
-                    client.phase.resume_running();
+                    can_overflow_compact: !state.overflow_compacted
+                        && prepared.action != RunAction::Compact,
+                },
+                client,
+                cancellation,
+                attempt::AttemptUsage {
+                    context_usage_anchor: &mut state.context_usage_anchor,
+                    total: &mut state.usage,
+                },
+            )
+            .await?
+            {
+                attempt::AttemptOutcome::Completed {
+                    cycle,
+                    pending_insertions,
+                } => CompletedCycle {
+                    provider_call_index,
+                    cycle: *cycle,
+                    pending_insertions,
+                },
+                attempt::AttemptOutcome::Interrupted { checkpoint } => {
+                    state.checkpoint = checkpoint;
                     continue 'model;
                 }
-                let (barrier, ready) = CommitBarrier::before_continue();
-                if emit(
+                attempt::AttemptOutcome::ContextOverflow { pending_insertions } => {
+                    state.overflow_compacted = true;
+                    state.checkpoint = messages::append_batches(
+                        &self.store,
+                        prepared,
+                        client,
+                        cancellation,
+                        state.checkpoint,
+                        pending_insertions,
+                    )
+                    .await?
+                    .0;
+                    let checkpoint_messages = self
+                        .store
+                        .load_checkpoint_messages(state.checkpoint)
+                        .await
+                        .map_err(failed)?;
+                    self.run_auto_compaction(
+                        prepared,
+                        &checkpoint_messages,
+                        client,
+                        cancellation,
+                        state,
+                    )
+                    .await?;
+                    continue 'model;
+                }
+            };
+
+            if prepared.action == RunAction::Compact {
+                state.checkpoint = compaction::finish_explicit_compaction(
+                    &self.store,
+                    prepared,
+                    state.checkpoint,
+                    completed.cycle,
+                    completed.pending_insertions,
                     client,
-                    RunEvent::MessagesCommitted(MessagesCommitted {
-                        checkpoint_id: checkpoint,
-                        tool_round_version: 0,
-                        cause: CommitCause::FinalTurn,
-                        barrier,
-                    }),
+                    cancellation,
                 )
-                .await
-                .is_err()
+                .await?;
+                return Ok(());
+            }
+            if completed.cycle.calls.is_empty() {
+                if self
+                    .finish_assistant_turn(prepared, completed, client, cancellation, state)
+                    .await?
                 {
-                    return (client_failure(), usage);
+                    continue 'model;
                 }
-                if let Err(outcome) = wait_for_state_ready(ready, cancellation).await {
-                    return (outcome, usage);
-                }
-                return (RunOutcome::Completed, usage);
+                return Ok(());
             }
 
-            let round_id =
-                ToolRoundId::new(format!("{}:round:{provider_call_index}", prepared.run_id));
-            checkpoint = match super::tool_round::execute(
+            let round_id = ToolRoundId::new(format!(
+                "{}:round:{}",
+                prepared.run_id, completed.provider_call_index
+            ));
+            state.checkpoint = tool_round::execute(
                 &self.store,
                 prepared,
                 client,
                 cancellation,
-                checkpoint,
-                super::tool_round::ToolRound {
+                state.checkpoint,
+                tool_round::ToolRound {
                     id: round_id,
                     assistant: ToolRoundAssistant {
-                        text: cycle.text,
-                        thinking: cycle.reasoning,
-                        model_call_id: cycle.model_call_id,
-                        replay_state: cycle.replay_state,
+                        text: completed.cycle.text,
+                        thinking: completed.cycle.reasoning,
+                        model_call_id: completed.cycle.model_call_id,
+                        replay_state: completed.cycle.replay_state,
                     },
-                    calls: cycle.calls,
+                    calls: completed.cycle.calls,
                     recovered_started_at_ms: None,
                 },
-                pending_insertions,
+                completed.pending_insertions,
             )
-            .await
-            {
-                Ok(checkpoint) => checkpoint,
-                Err(outcome) => return (outcome, usage),
-            };
+            .await?;
         }
     }
 
-    async fn auto_compact(
+    async fn commit_initial_messages(
         &self,
         prepared: &PreparedRun,
-        checkpoint: crate::model::CheckpointId,
-        messages: &[CanonicalMessage],
+        client: &RunPort,
+        cancellation: &CancellationToken,
+        state: &mut RunState,
+    ) -> std::result::Result<(), RunOutcome> {
+        if prepared.initial_messages.is_empty() {
+            return Ok(());
+        }
+        let mut changed = false;
+        for message in &prepared.initial_messages {
+            if cancellation.is_cancelled() {
+                return Err(RunOutcome::Cancelled);
+            }
+            let (next, inserted) = self
+                .store
+                .append_message_once(
+                    &prepared.conversation_id,
+                    &prepared.run_id,
+                    state.checkpoint,
+                    message,
+                )
+                .await
+                .map_err(failed)?;
+            state.checkpoint = next;
+            changed |= inserted;
+        }
+        if changed {
+            commit::commit_with_barrier(
+                client,
+                cancellation,
+                state.checkpoint,
+                CommitCause::InitialMessages,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn run_auto_compaction(
+        &self,
+        prepared: &PreparedRun,
+        checkpoint_messages: &[CanonicalMessage],
         client: &mut RunPort,
         cancellation: &CancellationToken,
-    ) -> std::result::Result<(crate::model::CheckpointId, Option<Usage>), RunOutcome> {
-        let current_ids = prepared
-            .initial_messages
-            .iter()
-            .map(|message| message.message_id.as_str())
-            .collect::<HashSet<_>>();
-        let (compactable, retained_request_context) =
-            super::compaction::partition(messages, &current_ids);
-        if compactable.is_empty() {
-            let projected = crate::model::project_messages(messages)
-                .map_err(|error| RunOutcome::Failed(error.into()))?;
-            let message = super::compaction::validate_compacted(prepared, &projected)
-                .err()
-                .unwrap_or_else(|| {
-                    "context overflow after compaction: no conversation history can be compacted"
-                        .into()
-                });
-            return Err(RunOutcome::Failed(RunFailure::Protocol(message)));
-        }
-
-        emit(client, RunEvent::AutoCompactionStarted)
-            .await
-            .map_err(|_| client_failure())?;
-        let provider_call_index = self
-            .store
-            .begin_provider_call(&prepared.run_id)
-            .await
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let history = crate::model::project_messages(&compactable)
-            .map(|history| {
-                super::compaction::compaction_history(history, prepared.model.context_window_tokens)
-            })
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let mut model = prepared.model.clone();
-        model.max_output_tokens = Some(super::compaction::OUTPUT_TOKENS);
-        model.reasoning.enabled = false;
-        model.reasoning.effort = None;
-        let invocation = crate::model::ModelInvocation {
-            call_id: format!("{}:{provider_call_index}", prepared.run_id),
-            run_id: prepared.run_id.to_string(),
-            conversation_id: prepared.conversation_id.to_string(),
-            provider_call_index,
-            request: crate::model::ModelRequest {
-                prompt: crate::model::PromptSpec {
-                    instructions: super::compaction::INSTRUCTIONS.into(),
-                    tools: Vec::new(),
-                },
-                model,
-                history,
-            },
-        };
-        let cycle_cancellation = cancellation.child_token();
-        let (silent_events, mut discarded_events) = tokio::sync::mpsc::channel(256);
-        let drain = tokio::spawn(async move { while discarded_events.recv().await.is_some() {} });
-        let mut pending_insertions = Vec::new();
-        let mut break_messages = None;
-        let cycle = {
-            let cycle = consume_model_cycle(
-                self.provider.stream(invocation, cycle_cancellation.clone()),
-                &silent_events,
-                &cycle_cancellation,
-            );
-            tokio::pin!(cycle);
-            loop {
-                tokio::select! {
-                    biased;
-                    command = client.commands.recv() => match command {
-                        Some(RunCommand::InsertMessages(insertion)) => {
-                            pending_insertions.push(insertion);
-                        }
-                        Some(RunCommand::BreakMessages(messages)) => {
-                            cycle_cancellation.cancel();
-                            break_messages = Some(messages);
-                            break cycle.await;
-                        }
-                        Some(RunCommand::Cancel) => {
-                            cycle_cancellation.cancel();
-                            let _ = cycle.await;
-                            return Err(RunOutcome::Cancelled);
-                        }
-                        Some(RunCommand::ToolResult(_)) => {
-                            cycle_cancellation.cancel();
-                            let _ = cycle.await;
-                            return Err(RunOutcome::Failed(RunFailure::Protocol(
-                                "received a tool result while automatic compaction was running".into(),
-                            )));
-                        }
-                        None => {
-                            cycle_cancellation.cancel();
-                            let _ = cycle.await;
-                            return Err(client_failure());
-                        }
-                    },
-                    result = &mut cycle => break result,
-                }
-            }
-        };
-        drop(silent_events);
-        let _ = drain.await;
-        if cancellation.is_cancelled() {
-            return Err(RunOutcome::Cancelled);
-        }
-        let (summary, compaction_usage) = match (break_messages.is_some(), cycle) {
-            (true, Ok(cycle)) => (
-                super::compaction::fallback_summary(&compactable),
-                cycle.usage,
-            ),
-            (true, Err(failure)) => (
-                super::compaction::fallback_summary(&compactable),
-                failure.usage,
-            ),
-            (false, Ok(cycle)) if cycle.calls.is_empty() && !cycle.text.trim().is_empty() => {
-                (cycle.text.trim().to_string(), cycle.usage)
-            }
-            (false, Ok(cycle)) => {
-                tracing::warn!("automatic compaction returned no usable summary; using fallback");
-                (
-                    super::compaction::fallback_summary(&compactable),
-                    cycle.usage,
-                )
-            }
-            (false, Err(failure)) => {
-                tracing::warn!(error = ?failure.failure, "automatic compaction model failed; using fallback");
-                (
-                    super::compaction::fallback_summary(&compactable),
-                    failure.usage,
-                )
-            }
-        };
-        let event_id = format!("summary:auto:{}:{provider_call_index}", prepared.run_id);
-        let summary_message = CanonicalMessage {
-            message_id: format!("runtime:{event_id}"),
-            role: Role::User,
-            origin: Origin::Runtime,
-            content: MessageContent::Parts {
-                parts: vec![crate::model::ContentPart::Text {
-                    text: format!("<conversation_summary>\n{summary}\n</conversation_summary>"),
-                }],
-            },
-            runtime_event_id: Some(event_id),
-        };
-        let mut replacement = retained_request_context.into_iter().collect::<Vec<_>>();
-        replacement.push(summary_message);
-        replacement.extend(prepared.initial_messages.iter().cloned());
-        let projected_replacement = crate::model::project_messages(&replacement)
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        super::compaction::validate_compacted(prepared, &projected_replacement)
-            .map_err(|message| RunOutcome::Failed(RunFailure::Protocol(message)))?;
-        let mut checkpoint = self
-            .store
-            .replace_checkpoint(
-                &prepared.conversation_id,
-                &prepared.run_id,
-                checkpoint,
-                &replacement,
-            )
-            .await
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let (barrier, ready) = CommitBarrier::before_continue();
-        emit(
-            client,
-            RunEvent::MessagesCommitted(MessagesCommitted {
-                checkpoint_id: checkpoint,
-                tool_round_version: 0,
-                cause: CommitCause::Compaction { summary },
-                barrier,
-            }),
-        )
-        .await
-        .map_err(|_| client_failure())?;
-        wait_for_state_ready(ready, cancellation).await?;
-        emit(client, RunEvent::AutoCompactionCompleted)
-            .await
-            .map_err(|_| client_failure())?;
-        emit(client, RunEvent::UsageSnapshot(context_usage_snapshot(0)))
-            .await
-            .map_err(|_| client_failure())?;
-        checkpoint = super::messages::append_batches(
+        state: &mut RunState,
+    ) -> std::result::Result<(), RunOutcome> {
+        let (next_checkpoint, compaction_usage) = compaction::execute_auto_compaction(
             &self.store,
+            self.provider.as_ref(),
             prepared,
+            state.checkpoint,
+            checkpoint_messages,
             client,
             cancellation,
-            checkpoint,
-            pending_insertions,
         )
-        .await?
-        .0;
-        if let Some(messages) = break_messages {
-            checkpoint = super::messages::append_batches(
+        .await?;
+        state.checkpoint = next_checkpoint;
+        state.context_usage_anchor = None;
+        if let Some(compaction_usage) = compaction_usage {
+            attempt::accumulate_usage(&mut state.usage, compaction_usage);
+        }
+        Ok(())
+    }
+
+    async fn finish_assistant_turn(
+        &self,
+        prepared: &PreparedRun,
+        completed: CompletedCycle,
+        client: &mut RunPort,
+        cancellation: &CancellationToken,
+        state: &mut RunState,
+    ) -> std::result::Result<bool, RunOutcome> {
+        let CompletedCycle {
+            provider_call_index,
+            cycle,
+            pending_insertions,
+        } = completed;
+        let assistant = CanonicalMessage {
+            message_id: format!("{}:assistant:{provider_call_index}", prepared.run_id),
+            role: Role::Assistant,
+            origin: Origin::Assistant,
+            content: MessageContent::Assistant {
+                text: cycle.text,
+                thinking: cycle.reasoning,
+                tool_round_id: None,
+                replay_state: cycle.replay_state,
+                tool_calls: Vec::new(),
+            },
+            runtime_event_id: None,
+        };
+        state.checkpoint = self
+            .store
+            .append_checkpoint(
+                &prepared.conversation_id,
+                &prepared.run_id,
+                state.checkpoint,
+                &[assistant],
+            )
+            .await
+            .map_err(failed)?;
+        if !pending_insertions.is_empty() {
+            let (next, inserted) = messages::append_batches(
                 &self.store,
                 prepared,
                 client,
                 cancellation,
-                checkpoint,
-                vec![messages],
+                state.checkpoint,
+                pending_insertions,
+            )
+            .await?;
+            state.checkpoint = next;
+            if inserted {
+                return Ok(true);
+            }
+        }
+        client.phase.begin_finalizing();
+        let closing_insertions = messages::drain_accepted(client)?;
+        if !closing_insertions.is_empty() {
+            state.checkpoint = messages::append_batches(
+                &self.store,
+                prepared,
+                client,
+                cancellation,
+                state.checkpoint,
+                closing_insertions,
             )
             .await?
             .0;
+            client.phase.resume_running();
+            return Ok(true);
         }
-        Ok((checkpoint, compaction_usage))
+        commit::commit_with_barrier(
+            client,
+            cancellation,
+            state.checkpoint,
+            CommitCause::FinalTurn,
+        )
+        .await?;
+        Ok(false)
+    }
+}
+
+async fn finalize_outcome(
+    prepared: &PreparedRun,
+    client: &RunPort,
+    outcome: RunOutcome,
+) -> RunOutcome {
+    crate::diagnostics::capture_run_outcome(
+        &prepared.run_id.to_string(),
+        &prepared.conversation_id.to_string(),
+        prepared.cursor_request_id.as_deref(),
+        Some(prepared.model.model_id.as_str()),
+        &outcome,
+    );
+    client.phase.finish();
+    let _ = client.events.send(RunEvent::Ended(outcome.clone())).await;
+    outcome
+}
+
+fn terminate_history(
+    is_compact: bool,
+    projected_history: Vec<ProjectedMessage>,
+) -> Vec<ProjectedMessage> {
+    if is_compact {
+        history::user_terminated(
+            projected_history,
+            "compaction:instruction",
+            compaction::INSTRUCTIONS,
+        )
+    } else {
+        history::user_terminated(projected_history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
     }
 }
 
 async fn hydrate_tool_images(
     store: &Store,
-    messages: &mut [crate::model::ProjectedMessage],
+    messages: &mut [ProjectedMessage],
 ) -> crate::Result<()> {
     use crate::{
         model::{ContentPart, ProjectedContent},
@@ -1061,81 +576,30 @@ async fn hydrate_tool_images(
     Ok(())
 }
 
-fn context_usage_snapshot(tokens: u64) -> Usage {
-    Usage {
-        input_tokens: Some(tokens),
-        context_input_tokens: Some(tokens),
-        output_tokens: Some(0),
-        total_tokens: Some(tokens),
-        cache_read_tokens: Some(0),
-        cache_write_tokens: Some(0),
-        reasoning_tokens: Some(0),
-    }
-}
-
-fn update_context_usage_anchor(
-    anchor: &mut Option<ContextUsageAnchor>,
-    usage: Usage,
-    message_count: usize,
-) {
-    if let Some(context_input_tokens) = usage.context_input_tokens {
-        *anchor = Some(ContextUsageAnchor {
-            context_input_tokens,
-            message_count,
-        });
-    }
-}
-
-fn accumulate_usage(total: &mut Option<Usage>, usage: Usage) {
-    match total {
-        Some(total) => *total += usage,
-        None => *total = Some(usage),
-    }
-}
-
-pub(super) async fn wait_for_state_ready(
-    ready: tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
-    cancellation: &CancellationToken,
-) -> std::result::Result<(), RunOutcome> {
-    let result = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(RunOutcome::Cancelled),
-        result = ready => result,
-    };
-    match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(RunOutcome::Failed(RunFailure::Client(error))),
-        Err(_) if cancellation.is_cancelled() => Err(RunOutcome::Cancelled),
-        Err(_) => Err(client_failure()),
-    }
-}
-
-pub(super) async fn emit(client: &RunPort, event: RunEvent) -> Result<(), ()> {
-    client.events.send(event).await.map_err(|_| ())
-}
-
-pub(super) fn client_failure() -> RunOutcome {
-    RunOutcome::Failed(RunFailure::Client("client event channel closed".into()))
-}
-
-fn failure_message(failure: &RunFailure) -> String {
-    match failure {
-        RunFailure::Protocol(message)
-        | RunFailure::Provider(message)
-        | RunFailure::Store(message)
-        | RunFailure::Client(message) => message.clone(),
-    }
+fn failed(error: crate::Error) -> RunOutcome {
+    RunOutcome::Failed(error.into())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+    };
+
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::{
-        model::{ConversationId, ModelInvocation, ModelSpec, PromptSpec, RunId, RunKind},
+        model::{
+            ContentPart, ConversationId, ModelInvocation, ModelSpec, ProjectedContent, PromptSpec,
+            RunId, RunKind,
+        },
         provider::{FinishReason, ModelEvent, ProviderStream},
-        run::channel,
+        run::{channel, CommandResult},
     };
 
     struct CountingProvider {
@@ -1161,6 +625,102 @@ mod tests {
         }
     }
 
+    enum ScriptedStream {
+        Events(Vec<crate::Result<ModelEvent>>),
+        Pending(Arc<Notify>),
+    }
+
+    struct ScriptedProvider {
+        responses: Mutex<VecDeque<ScriptedStream>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(responses: Vec<ScriptedStream>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<ModelRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Provider for ScriptedProvider {
+        fn stream(
+            &self,
+            invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            self.requests.lock().unwrap().push(invocation.request);
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("configured scripted stream");
+            match next {
+                ScriptedStream::Events(events) => Box::pin(tokio_stream::iter(events)),
+                ScriptedStream::Pending(started) => {
+                    started.notify_one();
+                    Box::pin(futures_util::stream::pending())
+                }
+            }
+        }
+    }
+
+    fn text_stream(call_id: &str, text: &str, usage: Option<Usage>) -> ScriptedStream {
+        let mut events = vec![
+            Ok(ModelEvent::Start {
+                model_call_id: call_id.into(),
+            }),
+            Ok(ModelEvent::TextStart),
+            Ok(ModelEvent::TextDelta(text.into())),
+            Ok(ModelEvent::TextEnd),
+        ];
+        if let Some(usage) = usage {
+            events.push(Ok(ModelEvent::Usage(usage)));
+        }
+        events.push(Ok(ModelEvent::Done(FinishReason::Stop)));
+        ScriptedStream::Events(events)
+    }
+
+    fn runtime_message(event_id: &str, text: &str) -> CanonicalMessage {
+        let mut message = CanonicalMessage::text(
+            format!("runtime:{event_id}"),
+            Role::User,
+            Origin::Runtime,
+            text,
+        );
+        message.runtime_event_id = Some(event_id.into());
+        message
+    }
+
+    fn prepared_run(
+        run_id: &str,
+        conversation_id: ConversationId,
+        base_checkpoint_id: CheckpointId,
+        model: ModelSpec,
+        initial_messages: Vec<CanonicalMessage>,
+    ) -> PreparedRun {
+        PreparedRun {
+            run_id: RunId::new(run_id),
+            cursor_request_id: None,
+            conversation_id,
+            kind: RunKind::Root,
+            model,
+            prompt: PromptSpec {
+                instructions: String::new(),
+                tools: Vec::new(),
+            },
+            initial_messages,
+            action: RunAction::Start,
+            base_checkpoint_id,
+        }
+    }
+
     #[tokio::test]
     async fn client_disconnect_during_stream_does_not_retry_provider() {
         let store = Store::connect("sqlite::memory:").await.unwrap();
@@ -1174,20 +734,13 @@ mod tests {
             }),
         );
         let run_id = RunId::new("run-disconnect");
-        let prepared = PreparedRun {
-            run_id: run_id.clone(),
-            cursor_request_id: None,
+        let prepared = prepared_run(
+            run_id.as_str(),
             conversation_id,
-            kind: RunKind::Root,
-            model: ModelSpec::new("test-model"),
-            prompt: PromptSpec {
-                instructions: String::new(),
-                tools: Vec::new(),
-            },
-            initial_messages: Vec::new(),
-            action: RunAction::Start,
             base_checkpoint_id,
-        };
+            ModelSpec::new("test-model"),
+            Vec::new(),
+        );
         let (port, session, handle) = channel(run_id, 1);
         drop(session);
 
@@ -1202,5 +755,343 @@ mod tests {
             1,
             "provider must not be retried after client event channel closes"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_compact_runs_silently_and_replaces_checkpoint_before_model_call() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let conversation_id = ConversationId::new("conv-auto-compact");
+        let prior = vec![
+            CanonicalMessage::text(
+                "request-context:ctx-1",
+                Role::User,
+                Origin::Runtime,
+                "project rules",
+            ),
+            CanonicalMessage::text("old-user", Role::User, Origin::User, "x".repeat(4_000)),
+            CanonicalMessage {
+                message_id: "old-assistant".into(),
+                role: Role::Assistant,
+                origin: Origin::Assistant,
+                content: MessageContent::Assistant {
+                    text: "old answer".into(),
+                    thinking: String::new(),
+                    tool_round_id: None,
+                    replay_state: None,
+                    tool_calls: Vec::new(),
+                },
+                runtime_event_id: None,
+            },
+        ];
+        let base_checkpoint_id = store
+            .import_checkpoint(&conversation_id, &prior)
+            .await
+            .unwrap();
+        let compaction_usage = Usage {
+            input_tokens: Some(100),
+            context_input_tokens: Some(100),
+            output_tokens: Some(25),
+            total_tokens: Some(125),
+            ..Default::default()
+        };
+        let main_usage = Usage {
+            input_tokens: Some(60),
+            context_input_tokens: Some(60),
+            output_tokens: Some(10),
+            total_tokens: Some(70),
+            ..Default::default()
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedStream::Events(vec![
+                Ok(ModelEvent::Start {
+                    model_call_id: "compact-call".into(),
+                }),
+                Ok(ModelEvent::ThinkingStart),
+                Ok(ModelEvent::ThinkingDelta("hidden thought".into())),
+                Ok(ModelEvent::ThinkingEnd),
+                Ok(ModelEvent::TextStart),
+                Ok(ModelEvent::TextDelta("Compacted summary".into())),
+                Ok(ModelEvent::TextEnd),
+                Ok(ModelEvent::Usage(compaction_usage)),
+                Ok(ModelEvent::Done(FinishReason::Stop)),
+            ]),
+            text_stream("main-call", "Final reply", Some(main_usage)),
+        ]));
+        let mut model = ModelSpec::new("test-model");
+        model.context_window_tokens = Some(500);
+        let prepared = prepared_run(
+            "run-auto-compact",
+            conversation_id,
+            base_checkpoint_id,
+            model,
+            vec![CanonicalMessage::text(
+                "current-user",
+                Role::User,
+                Origin::User,
+                "continue",
+            )],
+        );
+        let (port, mut session, handle) = channel(prepared.run_id.clone(), 32);
+        let task = tokio::spawn({
+            let engine = RunEngine::new(store, provider.clone());
+            let cancellation = handle.cancellation();
+            async move { engine.run(prepared, port, cancellation).await }
+        });
+
+        let mut saw_started = false;
+        let mut saw_completed = false;
+        let mut committed_summary = None;
+        let mut streamed_text = String::new();
+        let mut streamed_thinking = String::new();
+        while let Some(event) = session.events.recv().await {
+            match event {
+                RunEvent::AutoCompactionStarted => saw_started = true,
+                RunEvent::AutoCompactionCompleted => saw_completed = true,
+                RunEvent::TextDelta(delta) => streamed_text.push_str(&delta),
+                RunEvent::ThinkingDelta(delta) => streamed_thinking.push_str(&delta),
+                RunEvent::MessagesCommitted(committed) => {
+                    if let CommitCause::Compaction { summary } = &committed.cause {
+                        committed_summary = Some(summary.clone());
+                    }
+                    committed.barrier.complete(Ok(()));
+                }
+                RunEvent::Ended(outcome) => {
+                    assert_eq!(outcome, RunOutcome::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(task.await.unwrap(), RunOutcome::Completed);
+        assert!(saw_started);
+        assert!(saw_completed);
+        assert_eq!(committed_summary.as_deref(), Some("Compacted summary"));
+        assert_eq!(streamed_text, "Final reply");
+        assert!(streamed_thinking.is_empty());
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].prompt.instructions, compaction::INSTRUCTIONS);
+        assert!(requests[0].prompt.tools.is_empty());
+        assert_eq!(requests[1].history.len(), 3);
+        assert_eq!(requests[1].history[0].message_id, "request-context:ctx-1");
+        assert!(requests[1].history[1]
+            .message_id
+            .starts_with("runtime:summary:auto:"));
+        assert!(matches!(
+            &requests[1].history[1].content,
+            ProjectedContent::Parts(parts)
+                if matches!(parts.as_slice(), [ContentPart::Text { text }] if text.contains("Compacted summary"))
+        ));
+        assert_eq!(requests[1].history[2].message_id, "current-user");
+    }
+
+    #[tokio::test]
+    async fn break_messages_during_stream_aborts_cycle_and_continues_next_turn() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let conversation_id = ConversationId::new("conv-break-stream");
+        let base_checkpoint_id = store.ensure_conversation(&conversation_id).await.unwrap();
+        let started = Arc::new(Notify::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedStream::Pending(started.clone()),
+            text_stream("call-2", "after stream break", None),
+        ]));
+        let prepared = prepared_run(
+            "run-break-stream",
+            conversation_id,
+            base_checkpoint_id,
+            ModelSpec::new("test-model"),
+            Vec::new(),
+        );
+        let (port, mut session, handle) = channel(prepared.run_id.clone(), 32);
+        let task = tokio::spawn({
+            let engine = RunEngine::new(store, provider.clone());
+            let cancellation = handle.cancellation();
+            async move { engine.run(prepared, port, cancellation).await }
+        });
+
+        started.notified().await;
+        let break_task = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .break_messages(
+                        "brk-stream".into(),
+                        vec![runtime_message("brk-stream", "new instruction")],
+                    )
+                    .await
+            }
+        });
+
+        let mut lifecycle = Vec::new();
+        let mut streamed_text = String::new();
+        while let Some(event) = session.events.recv().await {
+            match event {
+                RunEvent::CycleInterrupted => lifecycle.push("interrupted".to_string()),
+                RunEvent::TextDelta(delta) => streamed_text.push_str(&delta),
+                RunEvent::MessagesCommitted(committed) => {
+                    match &committed.cause {
+                        CommitCause::RuntimeEvent { event_id } => {
+                            lifecycle.push(format!("runtime:{event_id}"));
+                        }
+                        CommitCause::FinalTurn => lifecycle.push("final_turn".to_string()),
+                        _ => {}
+                    }
+                    committed.barrier.complete(Ok(()));
+                }
+                RunEvent::Ended(outcome) => {
+                    assert_eq!(outcome, RunOutcome::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(break_task.await.unwrap(), CommandResult::Applied);
+        assert_eq!(task.await.unwrap(), RunOutcome::Completed);
+        assert_eq!(
+            lifecycle,
+            ["interrupted", "runtime:brk-stream", "final_turn"]
+        );
+        assert_eq!(streamed_text, "after stream break");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .history
+            .iter()
+            .any(|message| message.message_id == "runtime:brk-stream"));
+    }
+
+    #[tokio::test]
+    async fn break_messages_during_retry_backoff_aborts_wait_and_continues_next_turn() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let conversation_id = ConversationId::new("conv-break-backoff");
+        let base_checkpoint_id = store.ensure_conversation(&conversation_id).await.unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            ScriptedStream::Events(vec![Err(crate::Error::provider_with_status(
+                502,
+                "bad gateway",
+            ))]),
+            text_stream("call-2", "after backoff break", None),
+        ]));
+        let prepared = prepared_run(
+            "run-break-backoff",
+            conversation_id,
+            base_checkpoint_id,
+            ModelSpec::new("test-model"),
+            Vec::new(),
+        );
+        let (port, mut session, handle) = channel(prepared.run_id.clone(), 32);
+        let task = tokio::spawn({
+            let engine = RunEngine::new(store, provider.clone());
+            let cancellation = handle.cancellation();
+            async move { engine.run(prepared, port, cancellation).await }
+        });
+
+        let mut lifecycle = Vec::new();
+        let mut streamed_text = String::new();
+        let mut break_message = Some(runtime_message("brk-backoff", "interrupt backoff"));
+        let mut break_task = None;
+        while let Some(event) = session.events.recv().await {
+            match event {
+                RunEvent::ModelAttemptFailed { attempt, .. } => {
+                    lifecycle.push(format!("failed:{attempt}"));
+                    if let Some(message) = break_message.take() {
+                        let handle = handle.clone();
+                        break_task = Some(tokio::spawn(async move {
+                            handle
+                                .break_messages("brk-backoff".into(), vec![message])
+                                .await
+                        }));
+                    }
+                }
+                RunEvent::CycleInterrupted => lifecycle.push("interrupted".to_string()),
+                RunEvent::TextDelta(delta) => streamed_text.push_str(&delta),
+                RunEvent::MessagesCommitted(committed) => {
+                    match &committed.cause {
+                        CommitCause::RuntimeEvent { event_id } => {
+                            lifecycle.push(format!("runtime:{event_id}"));
+                        }
+                        CommitCause::FinalTurn => lifecycle.push("final_turn".to_string()),
+                        _ => {}
+                    }
+                    committed.barrier.complete(Ok(()));
+                }
+                RunEvent::Ended(outcome) => {
+                    assert_eq!(outcome, RunOutcome::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            break_task.expect("break sent").await.unwrap(),
+            CommandResult::Applied
+        );
+        assert_eq!(task.await.unwrap(), RunOutcome::Completed);
+        assert_eq!(
+            lifecycle,
+            [
+                "failed:1",
+                "interrupted",
+                "runtime:brk-backoff",
+                "final_turn"
+            ]
+        );
+        assert_eq!(streamed_text, "after backoff break");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .history
+            .iter()
+            .any(|message| message.message_id == "runtime:brk-backoff"));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_4xx_fails_run_without_retry() {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let conversation_id = ConversationId::new("conv-4xx");
+        let base_checkpoint_id = store.ensure_conversation(&conversation_id).await.unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![ScriptedStream::Events(vec![
+            Err(crate::Error::provider_with_status(401, "invalid api key")),
+        ])]));
+        let prepared = prepared_run(
+            "run-4xx",
+            conversation_id,
+            base_checkpoint_id,
+            ModelSpec::new("test-model"),
+            Vec::new(),
+        );
+        let (port, mut session, handle) = channel(prepared.run_id.clone(), 16);
+        let task = tokio::spawn({
+            let engine = RunEngine::new(store, provider.clone());
+            let cancellation = handle.cancellation();
+            async move { engine.run(prepared, port, cancellation).await }
+        });
+
+        let mut saw_attempt_failed = false;
+        let mut ended = None;
+        while let Some(event) = session.events.recv().await {
+            match event {
+                RunEvent::ModelAttemptFailed { .. } => saw_attempt_failed = true,
+                RunEvent::MessagesCommitted(committed) => committed.barrier.complete(Ok(())),
+                RunEvent::Ended(outcome) => {
+                    ended = Some(outcome);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let expected = RunOutcome::Failed(RunFailure::Provider {
+            message: "invalid api key".into(),
+            http_status: Some(401),
+        });
+        assert_eq!(ended, Some(expected.clone()));
+        assert_eq!(task.await.unwrap(), expected);
+        assert!(!saw_attempt_failed);
+        assert_eq!(provider.requests().len(), 1);
     }
 }

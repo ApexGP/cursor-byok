@@ -110,8 +110,8 @@ pub(crate) fn from_interaction(
                 (rejected.reason.clone(), true)
             }
             pb::generate_image_request_response::Result::Approved(_) => {
-                return Err(Error::Provider(
-                    "GenerateImage requires a configured server-side image executor".into(),
+                return Err(Error::provider(
+                    "GenerateImage requires a configured server-side image executor",
                 ));
             }
         },

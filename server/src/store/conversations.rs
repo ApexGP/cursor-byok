@@ -20,11 +20,16 @@ impl Store {
         .bind(conversation_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|row| Conversation {
-            conversation_id: conversation_id.clone(),
-            current_checkpoint_id: CheckpointId(row.get(0)),
-            active_run_id: row.get::<Option<String>, _>(1).map(RunId),
-        }))
+        row.map(|row| {
+            Ok(Conversation {
+                conversation_id: conversation_id.clone(),
+                current_checkpoint_id: CheckpointId(row.try_get("current_checkpoint_id")?),
+                active_run_id: row
+                    .try_get::<Option<String>, _>("active_run_id")?
+                    .map(RunId),
+            })
+        })
+        .transpose()
     }
 
     pub(crate) async fn ensure_conversation_tx(
@@ -85,16 +90,15 @@ impl Store {
         .bind(conversation_id.as_str())
         .fetch_optional(&mut **tx)
         .await?;
-        match row {
-            Some(row)
-                if row.get::<Option<i64>, _>(0) == Some(expected.0)
-                    && row.get::<Option<&str>, _>(1) == Some(run_id.as_str()) =>
-            {
-                Ok(())
+        if let Some(row) = row {
+            let current_checkpoint_id: Option<i64> = row.try_get("current_checkpoint_id")?;
+            let active_run_id: Option<&str> = row.try_get("active_run_id")?;
+            if current_checkpoint_id == Some(expected.0) && active_run_id == Some(run_id.as_str()) {
+                return Ok(());
             }
-            _ => Err(Error::Store(format!(
-                "run {run_id} no longer owns conversation {conversation_id} at checkpoint {expected}"
-            ))),
         }
+        Err(Error::Store(format!(
+            "run {run_id} no longer owns conversation {conversation_id} at checkpoint {expected}"
+        )))
     }
 }

@@ -1,6 +1,8 @@
 //! Exposes the provider-independent Agent Run loop.
 
+mod attempt;
 mod command;
+mod commit;
 mod compaction;
 mod engine;
 mod event;

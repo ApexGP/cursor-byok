@@ -112,7 +112,7 @@ async fn build_report_inner(
     let event = hub
         .event(report_id)
         .await
-        .ok_or_else(|| Error::Store(format!("diagnostic report not found: {report_id}")))?;
+        .ok_or_else(|| Error::NotFound(format!("diagnostic report {report_id}")))?;
     let config = hub.config();
     let app = collect_base_evidence(&config.app_version, cursor_version);
     let logs = match log_dir {
@@ -325,14 +325,7 @@ fn timestamp(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn report_to_value(report: &DiagnosticReport, bundle: Option<&BundleLink>) -> Value {
-    let mut logs = Map::new();
-    logs.insert("tail".to_string(), json!(&report.logs.lines));
-    logs.insert("truncated".to_string(), json!(report.logs.truncated));
-    if let Some(error) = &report.logs.error {
-        logs.insert("error".to_string(), json!(error));
-    }
-
+fn report_base_map(report: &DiagnosticReport) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("schemaVersion".to_string(), json!(report.schema_version));
     map.insert("reportId".to_string(), json!(&report.report_id));
@@ -370,6 +363,18 @@ fn report_to_value(report: &DiagnosticReport, bundle: Option<&BundleLink>) -> Va
     if timeline_truncated {
         map.insert("timelineTruncated".to_string(), json!(true));
     }
+    map
+}
+
+fn report_to_value(report: &DiagnosticReport, bundle: Option<&BundleLink>) -> Value {
+    let mut logs = Map::new();
+    logs.insert("tail".to_string(), json!(&report.logs.lines));
+    logs.insert("truncated".to_string(), json!(report.logs.truncated));
+    if let Some(error) = &report.logs.error {
+        logs.insert("error".to_string(), json!(error));
+    }
+
+    let mut map = report_base_map(report);
     map.insert("logs".to_string(), Value::Object(logs));
     map.insert(
         "database".to_string(),
@@ -386,6 +391,36 @@ fn report_to_value(report: &DiagnosticReport, bundle: Option<&BundleLink>) -> Va
             }),
         );
     }
+    Value::Object(map)
+}
+
+/// Builds the bundle `report.json` document referencing sibling evidence files
+/// instead of duplicating raw log lines and database payloads.
+pub(crate) fn bundle_report_value(
+    report: &DiagnosticReport,
+    log_tail: &LogTail,
+    log_file: &str,
+    cursor_byok_file: &str,
+    cursor_state_file: &str,
+) -> Value {
+    let mut logs = Map::new();
+    logs.insert("file".to_string(), json!(log_file));
+    logs.insert("lineCount".to_string(), json!(log_tail.lines.len()));
+    logs.insert("truncated".to_string(), json!(log_tail.truncated));
+    if let Some(error) = &log_tail.error {
+        logs.insert("error".to_string(), json!(error));
+    }
+
+    let mut map = report_base_map(report);
+    map.insert("logs".to_string(), Value::Object(logs));
+    map.insert(
+        "database".to_string(),
+        json!({
+            "cursorByokFile": cursor_byok_file,
+            "cursorStateFile": cursor_state_file,
+        }),
+    );
+    map.insert("redaction".to_string(), report.redaction.clone());
     Value::Object(map)
 }
 
@@ -752,7 +787,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(build_report(&hub, "r-missing").await.is_err());
+        let error = build_report(&hub, "r-missing").await.unwrap_err();
+        assert!(
+            matches!(error, Error::NotFound(_)),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]

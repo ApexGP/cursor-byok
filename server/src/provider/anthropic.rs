@@ -1,20 +1,19 @@
 //! Implements the Anthropic provider adapter.
-use async_stream::try_stream;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::{
     config::ProviderConfig,
-    model::{ContentPart, ModelInvocation, ProjectedContent, ProjectedMessage, Role, Usage},
+    model::{
+        ContentPart, ModelInvocation, ModelRequest, ProjectedContent, ProjectedMessage, Role, Usage,
+    },
     Error, Result,
 };
 
 use super::{
-    attempt::{send_once, Attempt},
-    map_sse_error, merge_extra_params, provider_event_error,
+    merge_extra_params,
     recorder::recorded_headers,
+    sse::{drive_sse_stream, error_stream, SseAdapter},
     CallRecorder, FinishReason, ModelEvent, Provider, ProviderStream,
 };
 
@@ -50,227 +49,288 @@ impl Provider for AnthropicProvider {
         let client = self.client.clone();
         let config = self.config.clone();
         let recorder = self.recorder.clone();
-        Box::pin(try_stream! {
-            let ModelInvocation { call_id, request, .. } = invocation;
-            let mut messages = anthropic_messages(&request.history)?;
-            mark_cache_breakpoint(&mut messages);
-            let system = if request.prompt.instructions.is_empty() {
-                Value::String(String::new())
-            } else {
-                json!([{
-                    "type": "text",
-                    "text": request.prompt.instructions,
-                    "cache_control": {"type": "ephemeral"}
-                }])
-            };
-            let max_tokens = request.model.max_output_tokens.or(config.max_output_tokens)
-                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-            let mut body = json!({
-                "model": request.model.model_id, "system": system, "messages": messages,
-                "max_tokens": max_tokens, "stream": true
-            });
-            if !request.prompt.tools.is_empty() {
-                let tool_count = request.prompt.tools.len();
-                body["tools"] = json!(request.prompt.tools.iter().enumerate().map(|(index, tool)| {
-                    let mut value = json!({
-                        "name": tool.name, "description": tool.description, "input_schema": tool.parameters
-                    });
-                    if index + 1 == tool_count {
-                        value["cache_control"] = json!({"type": "ephemeral"});
-                    }
-                    value
-                }).collect::<Vec<_>>());
-            }
-            apply_model(&mut body, &request.model)?;
-            merge_extra_params(&mut body, &request.model.extra_params)?;
-            let request_headers = recorded_headers(
-                &config,
-                &[("content-type", "application/json"), ("anthropic-version", "2023-06-01")],
-            );
-            if let Some(recorder) = &recorder {
-                recorder.request(request_headers.clone(), &body).await?;
-            }
-            let attempt = send_once(
-                "Anthropic",
-                || client.post(&config.request_url)
-                    .header("x-api-key", &config.api_key).header("anthropic-version", "2023-06-01")
+        let ModelInvocation {
+            call_id, request, ..
+        } = invocation;
+        let body = match build_request_body(&request, config.max_output_tokens) {
+            Ok(body) => body,
+            Err(error) => return error_stream(error),
+        };
+        let request_headers = recorded_headers(
+            &config,
+            &[
+                ("content-type", "application/json"),
+                ("anthropic-version", "2023-06-01"),
+            ],
+        );
+        drive_sse_stream(
+            call_id,
+            request_headers,
+            body,
+            move |body| {
+                client
+                    .post(&config.request_url)
+                    .header("x-api-key", &config.api_key)
+                    .header("anthropic-version", "2023-06-01")
                     .headers(config.custom_headers.clone())
-                    .json(&body),
-                &cancellation,
-                recorder.as_ref(),
-            ).await?;
-            let Attempt::Response(response) = attempt else { return };
-            yield ModelEvent::Start { model_call_id: call_id };
-            let chunk_recorder = recorder.clone();
-            let chunks = response.bytes_stream()
-                .map(|chunk| chunk.map_err(Error::from))
-                .then(move |chunk| {
-                    let recorder = chunk_recorder.clone();
-                    async move {
-                        let chunk = chunk?;
-                        if let Some(recorder) = recorder { recorder.response_chunk(&chunk).await?; }
-                        Ok::<_, Error>(chunk)
-                    }
+                    .json(body)
+            },
+            recorder,
+            cancellation,
+            AnthropicSseAdapter::default(),
+        )
+    }
+}
+
+fn build_request_body(
+    request: &ModelRequest,
+    route_max_output_tokens: Option<u64>,
+) -> Result<Value> {
+    let mut messages = anthropic_messages(&request.history)?;
+    mark_cache_breakpoint(&mut messages);
+    let system = if request.prompt.instructions.is_empty() {
+        Value::String(String::new())
+    } else {
+        json!([{
+            "type": "text",
+            "text": request.prompt.instructions,
+            "cache_control": {"type": "ephemeral"}
+        }])
+    };
+    let max_tokens = request
+        .model
+        .max_output_tokens
+        .or(route_max_output_tokens)
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let mut body = json!({
+        "model": request.model.model_id,
+        "system": system,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": true
+    });
+    if !request.prompt.tools.is_empty() {
+        let tool_count = request.prompt.tools.len();
+        body["tools"] = json!(request
+            .prompt
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| {
+                let mut value = json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters
                 });
-            let source = chunks.eventsource();
-            futures_util::pin_mut!(source);
-            let mut block_types = std::collections::BTreeMap::<usize, String>::new();
-            let mut thinking_text = std::collections::HashMap::<usize, String>::new();
-            let mut thinking_signatures = std::collections::HashMap::<usize, String>::new();
-            let mut thinking_blocks = Vec::new();
-            let mut finish = None;
-            let mut saw_tool = false;
-            let mut terminal = false;
-            let mut final_usage = None::<Usage>;
-            while let Some(event) = tokio::select! {
-                _ = cancellation.cancelled() => { return; }
-                event = source.next() => event,
-            } {
-                let event = event.map_err(|error| map_sse_error("Anthropic", error))?;
-                let value: Value = serde_json::from_str(&event.data)?;
-                if let Some(error) = provider_event_error("Anthropic", &value) {
-                    Err(error)?;
+                if index + 1 == tool_count {
+                    value["cache_control"] = json!({"type": "ephemeral"});
                 }
-                let data_kind = value.get("type").and_then(Value::as_str);
-                let kind = match event.event.as_str() {
-                    "" | "message" => data_kind.unwrap_or(event.event.as_str()),
-                    kind => kind,
-                };
+                value
+            })
+            .collect::<Vec<_>>());
+    }
+    apply_model(&mut body, &request.model)?;
+    merge_extra_params(&mut body, &request.model.extra_params)?;
+    Ok(body)
+}
+
+#[derive(Default)]
+struct AnthropicSseAdapter {
+    block_types: std::collections::BTreeMap<usize, String>,
+    thinking_text: std::collections::HashMap<usize, String>,
+    thinking_signatures: std::collections::HashMap<usize, String>,
+    thinking_blocks: Vec<Value>,
+    finish: Option<FinishReason>,
+    saw_tool: bool,
+    terminal: bool,
+    final_usage: Option<Usage>,
+}
+
+impl AnthropicSseAdapter {
+    fn emit_terminal(&mut self, out: &mut Vec<ModelEvent>) {
+        for (index, kind) in std::mem::take(&mut self.block_types) {
+            out.extend(close_anthropic_block(
+                index,
+                &kind,
+                &mut self.thinking_text,
+                &mut self.thinking_signatures,
+                &mut self.thinking_blocks,
+            ));
+        }
+        self.terminal = true;
+        if !self.thinking_blocks.is_empty() {
+            out.push(ModelEvent::ProviderReplayState(
+                crate::model::ProviderReplayState {
+                    provider_kind: "anthropic".into(),
+                    value: json!({"blocks": std::mem::take(&mut self.thinking_blocks)}),
+                },
+            ));
+        }
+        if let Some(usage) = self.final_usage {
+            out.push(ModelEvent::Usage(usage));
+        }
+        let finish = match self.finish {
+            Some(FinishReason::Length) => FinishReason::Length,
+            _ if self.saw_tool => FinishReason::ToolUse,
+            Some(finish) => finish,
+            None => FinishReason::Stop,
+        };
+        out.push(ModelEvent::Done(finish));
+    }
+}
+
+impl SseAdapter for AnthropicSseAdapter {
+    fn label(&self) -> &'static str {
+        "Anthropic"
+    }
+
+    fn handle_event(
+        &mut self,
+        event_name: &str,
+        value: Value,
+        out: &mut Vec<ModelEvent>,
+    ) -> Result<()> {
+        let data_kind = value.get("type").and_then(Value::as_str);
+        let kind = match event_name {
+            "" | "message" => data_kind.unwrap_or(event_name),
+            kind => kind,
+        };
+        match kind {
+            "message_start" => {
+                if let Some(usage) = value.pointer("/message/usage") {
+                    merge_usage(
+                        self.final_usage.get_or_insert_default(),
+                        anthropic_usage(usage),
+                    );
+                }
+            }
+            "content_block_start" => {
+                let index = required_u64(&value, "index")? as usize;
+                let block = value.get("content_block").unwrap_or(&Value::Null);
+                let kind = required_string(block, "type")?;
+                self.block_types.insert(index, kind.into());
                 match kind {
-                    "message_start" => if let Some(usage) = value.pointer("/message/usage") {
-                        merge_usage(final_usage.get_or_insert_default(), anthropic_usage(usage));
-                    },
-                    "content_block_start" => {
-                        let index = required_u64(&value, "index")? as usize;
-                        let block = value.get("content_block").unwrap_or(&Value::Null);
-                        let kind = required_string(block, "type")?;
-                        block_types.insert(index, kind.into());
-                        match kind {
-                            "text" => yield ModelEvent::TextStart,
-                            "thinking" => {
-                                thinking_text.insert(index, String::new());
-                                thinking_signatures.insert(index, String::new());
-                                yield ModelEvent::ThinkingStart;
-                            }
-                            "redacted_thinking" => thinking_blocks.push(block.clone()),
-                            "tool_use" => {
-                                saw_tool = true;
-                                yield ModelEvent::ToolCallStart {
-                                    index,
-                                    call_id: required_string(block, "id")?.into(),
-                                    name: required_string(block, "name")?.into(),
-                                };
-                            }
-                            _ => {}
-                        }
+                    "text" => out.push(ModelEvent::TextStart),
+                    "thinking" => {
+                        self.thinking_text.insert(index, String::new());
+                        self.thinking_signatures.insert(index, String::new());
+                        out.push(ModelEvent::ThinkingStart);
                     }
-                    "content_block_delta" => {
-                        let index = required_u64(&value, "index")? as usize;
-                        let delta = value.get("delta").unwrap_or(&Value::Null);
-                        let delta_kind = required_string(delta, "type")?;
-                        if let std::collections::btree_map::Entry::Vacant(entry) = block_types.entry(index) {
-                            match delta_kind {
-                                "text_delta" => {
-                                    entry.insert("text".into());
-                                    yield ModelEvent::TextStart;
-                                }
-                                "thinking_delta" | "signature_delta" => {
-                                    entry.insert("thinking".into());
-                                    thinking_text.insert(index, String::new());
-                                    thinking_signatures.insert(index, String::new());
-                                    yield ModelEvent::ThinkingStart;
-                                }
-                                _ => {}
-                            }
-                        }
-                        match delta_kind {
-                            "text_delta" => if let Some(text) = delta.get("text").and_then(Value::as_str) { yield ModelEvent::TextDelta(text.into()); },
-                            "thinking_delta" => if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                                thinking_text.entry(index).or_default().push_str(text);
-                                yield ModelEvent::ThinkingDelta(text.into());
-                            },
-                            "signature_delta" => if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
-                                thinking_signatures.entry(index).or_default().push_str(signature);
-                            },
-                            "input_json_delta" => if let Some(text) = delta.get("partial_json").and_then(Value::as_str) { yield ModelEvent::ToolCallArgumentsDelta { index, delta: text.into() }; },
-                            _ => {}
-                        }
-                    }
-                    "content_block_stop" => {
-                        let index = required_u64(&value, "index")? as usize;
-                        if let Some(kind) = block_types.remove(&index) {
-                            for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
-                                yield event;
-                            }
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(usage) = value.get("usage") {
-                            merge_usage(final_usage.get_or_insert_default(), anthropic_usage(usage));
-                        }
-                        finish = match value.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                            Some("tool_use") => Some(FinishReason::ToolUse),
-                            Some("max_tokens" | "model_context_window_exceeded") => Some(FinishReason::Length),
-                            Some("end_turn" | "stop_sequence" | "pause_turn" | "refusal") => Some(FinishReason::Stop),
-                            None => finish,
-                            Some(_) => Some(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop }),
-                        };
-                    }
-                    "message_stop" => {
-                        for (index, kind) in std::mem::take(&mut block_types) {
-                            for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
-                                yield event;
-                            }
-                        }
-                        terminal = true;
-                        if !thinking_blocks.is_empty() {
-                            yield ModelEvent::ProviderReplayState(
-                                crate::model::ProviderReplayState {
-                                    provider_kind: "anthropic".into(),
-                                    value: json!({"blocks": std::mem::take(&mut thinking_blocks)}),
-                                },
-                            );
-                        }
-                        if let Some(usage) = final_usage {
-                            yield ModelEvent::Usage(usage);
-                        }
-                        let finish = match finish {
-                            Some(FinishReason::Length) => FinishReason::Length,
-                            _ if saw_tool => FinishReason::ToolUse,
-                            Some(finish) => finish,
-                            None => FinishReason::Stop,
-                        };
-                        yield ModelEvent::Done(finish);
+                    "redacted_thinking" => self.thinking_blocks.push(block.clone()),
+                    "tool_use" => {
+                        self.saw_tool = true;
+                        out.push(ModelEvent::ToolCallStart {
+                            index,
+                            call_id: required_string(block, "id")?.into(),
+                            name: required_string(block, "name")?.into(),
+                        });
                     }
                     _ => {}
                 }
             }
-            if !terminal && finish.is_some() {
-                for (index, kind) in std::mem::take(&mut block_types) {
-                    for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
-                        yield event;
+            "content_block_delta" => {
+                let index = required_u64(&value, "index")? as usize;
+                let delta = value.get("delta").unwrap_or(&Value::Null);
+                let delta_kind = required_string(delta, "type")?;
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.block_types.entry(index)
+                {
+                    match delta_kind {
+                        "text_delta" => {
+                            entry.insert("text".into());
+                            out.push(ModelEvent::TextStart);
+                        }
+                        "thinking_delta" | "signature_delta" => {
+                            entry.insert("thinking".into());
+                            self.thinking_text.insert(index, String::new());
+                            self.thinking_signatures.insert(index, String::new());
+                            out.push(ModelEvent::ThinkingStart);
+                        }
+                        _ => {}
                     }
                 }
-                if !thinking_blocks.is_empty() {
-                    yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
-                        provider_kind: "anthropic".into(),
-                        value: json!({"blocks": std::mem::take(&mut thinking_blocks)}),
-                    });
+                match delta_kind {
+                    "text_delta" => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            out.push(ModelEvent::TextDelta(text.into()));
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                            self.thinking_text.entry(index).or_default().push_str(text);
+                            out.push(ModelEvent::ThinkingDelta(text.into()));
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
+                            self.thinking_signatures
+                                .entry(index)
+                                .or_default()
+                                .push_str(signature);
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
+                            out.push(ModelEvent::ToolCallArgumentsDelta {
+                                index,
+                                delta: text.into(),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
-                if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
-                terminal = true;
-                let finish = match finish {
-                    Some(FinishReason::Length) => FinishReason::Length,
-                    _ if saw_tool => FinishReason::ToolUse,
-                    Some(finish) => finish,
-                    None => FinishReason::Stop,
+            }
+            "content_block_stop" => {
+                let index = required_u64(&value, "index")? as usize;
+                if let Some(kind) = self.block_types.remove(&index) {
+                    out.extend(close_anthropic_block(
+                        index,
+                        &kind,
+                        &mut self.thinking_text,
+                        &mut self.thinking_signatures,
+                        &mut self.thinking_blocks,
+                    ));
+                }
+            }
+            "message_delta" => {
+                if let Some(usage) = value.get("usage") {
+                    merge_usage(
+                        self.final_usage.get_or_insert_default(),
+                        anthropic_usage(usage),
+                    );
+                }
+                self.finish = match value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    Some("tool_use") => Some(FinishReason::ToolUse),
+                    Some("max_tokens" | "model_context_window_exceeded") => {
+                        Some(FinishReason::Length)
+                    }
+                    Some("end_turn" | "stop_sequence" | "pause_turn" | "refusal") => {
+                        Some(FinishReason::Stop)
+                    }
+                    None => self.finish,
+                    Some(_) => Some(if self.saw_tool {
+                        FinishReason::ToolUse
+                    } else {
+                        FinishReason::Stop
+                    }),
                 };
-                yield ModelEvent::Done(finish);
             }
-            if !terminal {
-                Err(Error::Provider("Anthropic stream ended without message_stop".into()))?;
-            }
-        })
+            "message_stop" => self.emit_terminal(out),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<ModelEvent>) -> Result<()> {
+        if !self.terminal && self.finish.is_some() {
+            self.emit_terminal(out);
+        }
+        if !self.terminal {
+            return Err(Error::provider(
+                "Anthropic stream ended without message_stop",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -303,7 +363,7 @@ fn close_anthropic_block(
 fn apply_model(body: &mut Value, model: &crate::model::ModelSpec) -> Result<()> {
     let object = body
         .as_object_mut()
-        .ok_or_else(|| Error::Provider("Anthropic request body is not an object".into()))?;
+        .ok_or_else(|| Error::provider("Anthropic request body is not an object"))?;
     if model.reasoning.enabled {
         object.insert(
             "thinking".into(),
@@ -470,14 +530,14 @@ fn required_string<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value
         .get(name)
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::Provider(format!("Anthropic event is missing {name}")))
+        .ok_or_else(|| Error::provider(format!("Anthropic event is missing {name}")))
 }
 
 fn required_u64(value: &Value, name: &str) -> Result<u64> {
     value
         .get(name)
         .and_then(Value::as_u64)
-        .ok_or_else(|| Error::Provider(format!("Anthropic event is missing {name}")))
+        .ok_or_else(|| Error::provider(format!("Anthropic event is missing {name}")))
 }
 
 pub(crate) fn anthropic_usage(value: &Value) -> Usage {
@@ -543,5 +603,55 @@ mod tests {
         assert_eq!(usage.context_input_tokens, Some(100_766));
         assert_eq!(usage.output_tokens, Some(191));
         assert_eq!(usage.total_tokens, Some(100_957));
+    }
+
+    #[test]
+    fn anthropic_adapter_shares_terminal_closing_across_message_stop_and_eof() {
+        let mut adapter = AnthropicSseAdapter::default();
+        let mut out = Vec::new();
+        adapter
+            .handle_event(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+                &mut out,
+            )
+            .unwrap();
+        adapter
+            .handle_event(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                &mut out,
+            )
+            .unwrap();
+        adapter
+            .handle_event(
+                "message_delta",
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+                &mut out,
+            )
+            .unwrap();
+        adapter.finish(&mut out).unwrap();
+
+        assert_eq!(
+            out,
+            vec![
+                ModelEvent::TextStart,
+                ModelEvent::TextDelta("ok".into()),
+                ModelEvent::TextEnd,
+                ModelEvent::Usage(Usage {
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                ModelEvent::Done(FinishReason::Stop),
+            ]
+        );
+
+        let mut incomplete = AnthropicSseAdapter::default();
+        let mut empty = Vec::new();
+        let err = incomplete.finish(&mut empty).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Provider { message, .. } if message == "Anthropic stream ended without message_stop"
+        ));
     }
 }

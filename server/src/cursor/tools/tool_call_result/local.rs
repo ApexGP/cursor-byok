@@ -3,7 +3,8 @@ use serde_json::Value;
 
 use crate::{
     cursor::{
-        protocol::proto::agent::v1 as pb, tools::codec as interaction, tools::runtime::ExecContext,
+        protocol::proto::agent::v1 as pb,
+        tools::{codec as interaction, kind::BuiltinTool, runtime::ExecContext},
     },
     model::{ToolCall, ToolResult},
     Error, Result,
@@ -18,11 +19,11 @@ pub(crate) fn local(
     message_index: usize,
     context: &ExecContext,
 ) -> Result<ToolCompletion> {
-    match normalized(&call.name).as_str() {
-        "todowrite" => todo_write(call),
-        "updatecurrentstep" => update_current_step(call, message_index),
-        "creategoal" => goal::create(call, context),
-        "updategoal" => goal::update(call, context),
+    match BuiltinTool::parse(&call.name) {
+        Some(BuiltinTool::TodoWrite) => todo_write(call),
+        Some(BuiltinTool::UpdateCurrentStep) => update_current_step(call, message_index),
+        Some(BuiltinTool::CreateGoal) => goal::create(call, context),
+        Some(BuiltinTool::UpdateGoal) => goal::update(call, context),
         _ => Err(Error::Protocol(format!("unsupported tool: {}", call.name))),
     }
 }
@@ -176,11 +177,4 @@ fn text(value: &Value, name: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .into()
-}
-
-fn normalized(name: &str) -> String {
-    name.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }

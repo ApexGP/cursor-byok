@@ -8,15 +8,13 @@ use crate::{
 };
 
 use super::{
-    engine::{client_failure, emit, wait_for_state_ready},
-    CommandResult, CommitBarrier, CommitCause, MessageBatch, MessagesCommitted, RunCommand,
-    RunEvent, RunFailure, RunOutcome, RunPort,
+    commit, CommandResult, CommitCause, MessageBatch, RunCommand, RunFailure, RunOutcome, RunPort,
 };
 
 pub(super) async fn append_batches(
     store: &Store,
     prepared: &PreparedRun,
-    client: &mut RunPort,
+    client: &RunPort,
     cancellation: &CancellationToken,
     mut checkpoint: CheckpointId,
     batches: Vec<MessageBatch>,
@@ -51,7 +49,7 @@ pub(super) fn drain_accepted(client: &mut RunPort) -> Result<Vec<MessageBatch>, 
             Ok(RunCommand::ToolResult(_)) => {}
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(messages),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                return Err(client_failure())
+                return Err(commit::client_failure())
             }
         }
     }
@@ -60,7 +58,7 @@ pub(super) fn drain_accepted(client: &mut RunPort) -> Result<Vec<MessageBatch>, 
 async fn append_one(
     store: &Store,
     prepared: &PreparedRun,
-    client: &mut RunPort,
+    client: &RunPort,
     cancellation: &CancellationToken,
     checkpoint: CheckpointId,
     message: CanonicalMessage,
@@ -85,18 +83,12 @@ async fn append_one(
     if !inserted {
         return Ok((checkpoint, false));
     }
-    let (barrier, ready) = CommitBarrier::before_continue();
-    emit(
+    commit::commit_with_barrier(
         client,
-        RunEvent::MessagesCommitted(MessagesCommitted {
-            checkpoint_id: checkpoint,
-            tool_round_version: 0,
-            cause: CommitCause::RuntimeEvent { event_id },
-            barrier,
-        }),
+        cancellation,
+        checkpoint,
+        CommitCause::RuntimeEvent { event_id },
     )
-    .await
-    .map_err(|_| client_failure())?;
-    wait_for_state_ready(ready, cancellation).await?;
+    .await?;
     Ok((checkpoint, true))
 }

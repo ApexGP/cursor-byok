@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use crate::{
-    cursor::protocol::proto::agent::v1 as pb,
+    cursor::{protocol::proto::agent::v1 as pb, tools::kind::BuiltinTool},
     model::{ToolCall, ToolResult},
     Result,
 };
@@ -20,10 +20,13 @@ pub(crate) fn complete(
 ) -> Result<ToolCompletion> {
     use pb::{mcp_tool_result::Result as McpResult, tool_call::Tool};
 
-    let (tool_name, fallback_description) = match normalized(&call.name).as_str() {
-        "semblesearch" => ("search", "Search the codebase"),
-        "semblefindrelated" => ("find_related", "Find related code"),
-        _ => (call.name.as_str(), "Search the codebase"),
+    let kind = BuiltinTool::parse(&call.name);
+    let tool_name = kind
+        .and_then(BuiltinTool::semble_wire_name)
+        .unwrap_or(call.name.as_str());
+    let fallback_description = match kind {
+        Some(BuiltinTool::SembleFindRelated) => "Find related code",
+        _ => "Search the codebase",
     };
     let description = call
         .arguments
@@ -101,12 +104,4 @@ pub(crate) fn complete(
             description: Some(description),
         }),
     ))
-}
-
-fn normalized(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }

@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn issue_url_stays_below_githubs_prefill_limit_for_unicode() {
         let draft = IssueDraft {
-            title: format!("[CB-APP-001] {}", "🚀".repeat(120)),
+            title: format!("[CB-APP-002] {}", "🚀".repeat(120)),
             body: "中".repeat(500),
             labels: vec![
                 "diagnostics".into(),
@@ -693,7 +693,7 @@ mod tests {
     #[test]
     fn issue_url_normalizes_the_repository_slug() {
         let draft = IssueDraft {
-            title: "[CB-APP-001] test".to_string(),
+            title: "[CB-APP-002] test".to_string(),
             body: "body".to_string(),
             labels: vec!["diagnostics".to_string()],
         };

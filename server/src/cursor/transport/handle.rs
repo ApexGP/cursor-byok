@@ -112,7 +112,7 @@ impl TransportHandle {
         self.commands
             .send(command)
             .await
-            .map_err(|_| Error::RunNotFound(self.request_id.clone()))
+            .map_err(|_| Error::NotFound(self.request_id.clone()))
     }
 
     pub async fn disconnect(&self) {
@@ -186,7 +186,7 @@ impl TransportHandle {
         if self.emit_frame(connect::encode_message(message)?) {
             Ok(())
         } else {
-            Err(Error::RunNotFound(self.request_id.clone()))
+            Err(Error::NotFound(self.request_id.clone()))
         }
     }
 
@@ -205,7 +205,7 @@ impl TransportHandle {
     pub(crate) fn admit(&self) -> Result<TransportAdmission> {
         self.lifecycle
             .admit()
-            .ok_or_else(|| Error::RunNotFound(self.request_id.clone()))
+            .ok_or_else(|| Error::NotFound(self.request_id.clone()))
     }
 
     pub(crate) fn begin_close(&self) {

@@ -526,11 +526,11 @@ async fn provider_overflow_refusal_compacts_and_retries_once() {
         .unwrap();
     let provider = fake_provider::FakeProvider::default();
     provider.push(text_response("first answer", 4_000, 12));
-    provider.push_error(cursor_server::Error::Provider(
+    provider.push_error(cursor_server::Error::provider_with_status(
+        400,
         "Anthropic 400 Bad Request: {\"type\":\"error\",\"error\":{\"type\":\
          \"invalid_request_error\",\"message\":\"prompt is too long: 1002148 tokens > \
-         1000000 maximum\"}}"
-            .into(),
+         1000000 maximum\"}}",
     ));
     provider.push(text_response("durable summary", 3_000, 20));
     provider.push(text_response("answer after compaction", 500, 20));

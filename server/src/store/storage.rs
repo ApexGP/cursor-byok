@@ -61,7 +61,7 @@ impl Store {
         // Hold the existing write coordinator through deletion and compaction so
         // new trace chunks and conversation writes resume only after maintenance.
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         match scope {
             StatisticsStorageScope::Details => {
                 Self::clear_detail_storage_tx(&mut transaction).await?;

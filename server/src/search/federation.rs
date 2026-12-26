@@ -1,14 +1,15 @@
 //! Aggregates and ranks results from search sources.
 use std::{cmp::Ordering, collections::HashMap};
 
-use futures_util::future::join_all;
+use futures_util::{stream, StreamExt};
 
-use crate::store::Store;
+use crate::network::NetworkClients;
 
 use super::{catalog, SearchEngine, SearchHit};
 
 const RRF_K: f64 = 60.0;
 const MAX_RESULTS: usize = 15;
+const MAX_CONCURRENT_ENGINES: usize = 8;
 
 #[derive(Clone)]
 pub struct WebSearch {
@@ -18,7 +19,7 @@ pub struct WebSearch {
 
 #[derive(Clone)]
 enum SearchClient {
-    Managed(Store),
+    Managed(NetworkClients),
     Direct(reqwest::Client),
 }
 
@@ -27,15 +28,15 @@ enum SearchClient {
 pub struct SearchError(String);
 
 impl WebSearch {
-    pub fn built_in() -> Self {
-        Self::with_engines(catalog::engines())
-    }
-
-    pub(crate) fn managed(store: Store) -> Self {
+    pub fn new(clients: NetworkClients) -> Self {
         Self {
-            client: SearchClient::Managed(store),
+            client: SearchClient::Managed(clients),
             engines: catalog::engines(),
         }
+    }
+
+    pub fn built_in() -> Self {
+        Self::with_engines(catalog::engines())
     }
 
     pub fn with_engines<I, E>(engines: I) -> Self
@@ -59,40 +60,46 @@ impl WebSearch {
             return Err(SearchError("query is empty".into()));
         }
         let client = match &self.client {
-            SearchClient::Managed(store) => crate::network::client(store)
+            SearchClient::Managed(clients) => clients
+                .default_client()
                 .await
                 .map_err(|error| SearchError(format!("HTTP client failed: {error}")))?,
             SearchClient::Direct(client) => client.clone(),
         };
-        let responses = join_all(
-            self.engines
-                .iter()
-                .map(|engine| engine.search(&client, query)),
-        )
-        .await;
+        let client = &client;
+        let tasks = self
+            .engines
+            .iter()
+            .map(|engine| async move { (engine.id(), engine.search(client, query).await) })
+            .collect::<Vec<_>>();
+        let responses = stream::iter(tasks)
+            .buffer_unordered(MAX_CONCURRENT_ENGINES)
+            .collect::<Vec<_>>()
+            .await;
         let mut merged = HashMap::<String, SearchHit>::new();
         let mut failures = Vec::new();
-        for (engine, response) in self.engines.iter().zip(responses) {
+        for (engine_id, response) in responses {
             match response {
                 Ok(results) if !results.is_empty() => {
                     tracing::debug!(
-                        engine = engine.id(),
+                        engine = engine_id,
                         results = results.len(),
                         "search engine completed"
                     );
-                    merge(&mut merged, engine.id(), results)
+                    merge(&mut merged, engine_id, results)
                 }
                 Ok(_) => {
-                    tracing::debug!(engine = engine.id(), "search engine returned no results");
-                    failures.push(engine.id().to_string());
+                    tracing::debug!(engine = engine_id, "search engine returned no results");
+                    failures.push(engine_id.to_string());
                 }
                 Err(error) => {
-                    tracing::warn!(engine = engine.id(), %error, "search engine failed");
-                    failures.push(engine.id().to_string());
+                    tracing::warn!(engine = engine_id, %error, "search engine failed");
+                    failures.push(engine_id.to_string());
                 }
             }
         }
         if merged.is_empty() {
+            failures.sort_unstable();
             return Err(SearchError(format!(
                 "no results from engines: {}",
                 failures.join(", ")
@@ -215,6 +222,104 @@ mod tests {
         assert!(
             merged["https://example.com/agreed"].score
                 > merged["https://example.com/repeated"].score
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_new_uses_managed_clients_and_catalog() {
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("search.db").display()
+        ))
+        .await
+        .unwrap();
+        let search = WebSearch::new(NetworkClients::new(store));
+
+        assert_eq!(search.engine_ids().len(), 23);
+        assert_send(search.search("rust"));
+    }
+
+    #[tokio::test]
+    async fn federation_caps_in_flight_engine_concurrency() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let engine_ids = [
+            "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08", "e09", "e10", "e11", "e12",
+            "e13", "e14", "e15", "e16",
+        ];
+        let total = engine_ids.len();
+
+        let server_in_flight = in_flight.clone();
+        let server_max = max_in_flight.clone();
+        let server = tokio::spawn(async move {
+            let body =
+                r#"{"items":[{"title":"Hit","link":"https://example.com/shared","snippet":"ok"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut handlers = Vec::with_capacity(total);
+            for _ in 0..total {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let in_flight = server_in_flight.clone();
+                let max_in_flight = server_max.clone();
+                let response = response.clone();
+                handlers.push(tokio::spawn(async move {
+                    let mut request = [0_u8; 512];
+                    let _ = socket.read(&mut request).await;
+                    let current = in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    max_in_flight.fetch_max(current, AtomicOrdering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }));
+            }
+            for handle in handlers {
+                handle.await.unwrap();
+            }
+        });
+
+        let engines = engine_ids
+            .into_iter()
+            .map(|id| {
+                SearchEngine::from(super::super::JsonEngine::new(
+                    id,
+                    format!("http://{address}/{id}?q={{query}}"),
+                    "/items",
+                    "/title",
+                    "/link",
+                    "/snippet",
+                    None,
+                ))
+            })
+            .collect();
+        let search = WebSearch {
+            client: SearchClient::Direct(reqwest::Client::builder().no_proxy().build().unwrap()),
+            engines,
+        };
+
+        let hits = search.search("rust").await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].engines.len(), total);
+        assert!(
+            max_in_flight.load(AtomicOrdering::SeqCst) <= MAX_CONCURRENT_ENGINES,
+            "observed {} concurrent engines, cap is {}",
+            max_in_flight.load(AtomicOrdering::SeqCst),
+            MAX_CONCURRENT_ENGINES
         );
     }
 }

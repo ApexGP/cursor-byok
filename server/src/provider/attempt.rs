@@ -38,10 +38,10 @@ where
         _ = cancellation.cancelled() => return Ok(Attempt::Cancelled),
         bytes = response.bytes() => bytes,
     }?;
-    Err(Error::Provider(format!(
-        "{label} {status}: {}",
-        String::from_utf8_lossy(&bytes)
-    )))
+    Err(Error::provider_with_status(
+        status.as_u16(),
+        format!("{label} {status}: {}", String::from_utf8_lossy(&bytes)),
+    ))
 }
 
 #[cfg(test)]
@@ -69,9 +69,14 @@ mod tests {
         let error = send_once("test", || client.get(&url), &CancellationToken::new(), None)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, Error::Provider(message) if message.contains("503") && message.contains("down"))
-        );
+        assert_eq!(error.provider_http_status(), Some(503));
+        assert!(matches!(
+            error,
+            Error::Provider {
+                ref message,
+                http_status: Some(503),
+            } if message.contains("503") && message.contains("down")
+        ));
     }
 
     #[tokio::test]

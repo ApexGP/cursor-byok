@@ -3,9 +3,10 @@
 
 use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
 
-use super::{normalized, ToolStart};
+use super::ToolStart;
 use crate::cursor::tools::{
     codec,
+    kind::BuiltinTool,
     runtime::{CursorToolRuntime, ExecContext},
     tool_call_result as result,
 };
@@ -15,12 +16,12 @@ pub(super) async fn start(
     call: &ToolCall,
     context: &ExecContext,
 ) -> Result<ToolStart> {
-    let message = match normalized(&call.name).as_str() {
-        "getmcptools" => {
+    let message = match BuiltinTool::parse(&call.name) {
+        Some(BuiltinTool::GetMcpTools) => {
             let id = runtime.reserve_exec(call, context).await?;
             codec::mcp_state_request(id, call)
         }
-        "callmcptool" => {
+        Some(BuiltinTool::CallMcpTool) => {
             let server = required(call, "server")?;
             let tool = required(call, "toolName")?;
             let Some(route) = context

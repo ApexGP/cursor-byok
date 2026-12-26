@@ -9,16 +9,40 @@ use crate::model::{CheckpointId, ToolCall, ToolRoundId, Usage};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunFailure {
     Protocol(String),
-    Provider(String),
+    Provider {
+        message: String,
+        http_status: Option<u16>,
+    },
     Store(String),
     Client(String),
 }
 
 impl RunFailure {
+    pub fn provider(message: impl Into<String>) -> Self {
+        Self::Provider {
+            message: message.into(),
+            http_status: None,
+        }
+    }
+
+    pub fn provider_with_status(http_status: u16, message: impl Into<String>) -> Self {
+        Self::Provider {
+            message: message.into(),
+            http_status: Some(http_status),
+        }
+    }
+
+    pub fn provider_http_status(&self) -> Option<u16> {
+        match self {
+            Self::Provider { http_status, .. } => *http_status,
+            _ => None,
+        }
+    }
+
     pub fn category(&self) -> &'static str {
         match self {
             Self::Protocol(_) => "protocol",
-            Self::Provider(_) => "provider",
+            Self::Provider { .. } => "provider",
             Self::Store(_) => "store",
             Self::Client(_) => "client",
         }
@@ -30,10 +54,20 @@ impl From<crate::Error> for RunFailure {
         use crate::Error;
         match error {
             Error::Protocol(message) | Error::Config(message) => Self::Protocol(message),
-            Error::Provider(message) => Self::Provider(message),
+            Error::Provider {
+                message,
+                http_status,
+            } => Self::Provider {
+                message,
+                http_status,
+            },
+            Error::Process(message) => Self::Store(format!("process error: {message}")),
             Error::Store(message) => Self::Store(message),
             Error::Cancelled => Self::Client("run was cancelled".into()),
-            Error::Http(error) => Self::Provider(error.to_string()),
+            Error::Http(error) => Self::Provider {
+                http_status: error.status().map(|status| status.as_u16()),
+                message: error.to_string(),
+            },
             Error::Database(error) => Self::Store(error.to_string()),
             Error::Migration(error) => Self::Store(error.to_string()),
             Error::MigrationTimeout {
@@ -46,7 +80,7 @@ impl From<crate::Error> for RunFailure {
             Error::Decode(error) => Self::Protocol(error.to_string()),
             Error::Encode(error) => Self::Protocol(error.to_string()),
             Error::Json(error) => Self::Protocol(error.to_string()),
-            Error::RunNotFound(run_id) => Self::Store(format!("run not found: {run_id}")),
+            Error::NotFound(resource) => Self::Store(format!("{resource} not found")),
         }
     }
 }

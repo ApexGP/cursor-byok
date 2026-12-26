@@ -18,8 +18,9 @@ use crate::{
         },
     },
     model::{
-        CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelLatency, ModelSpec,
-        Origin, PreparedRun, PromptSpec, Role, RunAction, RunId, RunKind,
+        CanonicalMessage, CheckpointId, ContentPart, ConversationId, MessageContent, ModelLatency,
+        ModelSpec, Origin, PreparedRun, PromptSpec, Role, RunAction, RunId, RunKind,
+        ToolDefinition,
     },
     store::{BlobId, Store},
     Error, Result,
@@ -62,22 +63,51 @@ pub(crate) struct PrepareDependencies<'a> {
     pub subagent_model: Option<&'a ModelSpec>,
 }
 
+struct CompiledModelPrompt {
+    model: ModelSpec,
+    prompt: PromptSpec,
+    checkpoint_prompt: PromptSpec,
+    dynamic: BTreeMap<String, (pb::McpToolDefinition, ToolDefinition)>,
+    subagent_model_overrides: Vec<(
+        crate::model::SubagentKind,
+        crate::model::SubagentModelOverride,
+    )>,
+    subagents_disabled: bool,
+    subagent_model_choices: SubagentModelChoices,
+}
+
+struct CompileMessagesContext<'a> {
+    conversation_id: &'a ConversationId,
+    checkpoint_mode: Mode,
+    base_checkpoint_id: CheckpointId,
+    base_messages: &'a [CanonicalMessage],
+    request_context: &'a pb::RequestContext,
+    model: &'a ModelSpec,
+    subagent_model_choices: &'a SubagentModelChoices,
+}
+
+struct ExecContextInput<'a> {
+    request: &'a pb::AgentRunRequest,
+    request_context: &'a pb::RequestContext,
+    conversation_id: &'a ConversationId,
+    model: &'a ModelSpec,
+    subagent_models: SubagentModelRegistry,
+    subagent_model_choices: SubagentModelChoices,
+    subagents_disabled: bool,
+    overrides: &'a [(
+        crate::model::SubagentKind,
+        crate::model::SubagentModelOverride,
+    )],
+    goal: GoalHandle,
+}
+
 pub(crate) async fn prepare(
     request_id: &str,
     request: &pb::AgentRunRequest,
     dependencies: PrepareDependencies<'_>,
 ) -> Result<(PreparedRun, CursorRunContext)> {
-    let PrepareDependencies {
-        compiler,
-        store,
-        checkpoint,
-        blob_sync,
-        context_sync,
-        local_rules_dir,
-        subagent_models,
-        subagent_model,
-    } = dependencies;
-    checkpoint
+    dependencies
+        .checkpoint
         .import_prefetched(&request.pre_fetched_blobs)
         .await?;
     let conversation_id = ConversationId::new(
@@ -89,76 +119,163 @@ pub(crate) async fn prepare(
     let run_id = execution_run_id(request_id);
     let mut base_messages = if request.conversation_state.is_some() {
         Some(
-            checkpoint
+            dependencies
+                .checkpoint
                 .hydrate_messages(request.conversation_state.as_ref())
                 .await?,
         )
     } else {
         None
     };
-    if let Some(trace) = blob_sync.trace() {
-        let hydrated_messages = base_messages.as_deref().unwrap_or_default();
-        let hydrated_images = hydrated_messages
-            .iter()
-            .map(|message| match &message.content {
-                MessageContent::Parts { parts } => parts
-                    .iter()
-                    .filter(|part| matches!(part, ContentPart::Image { .. }))
-                    .count(),
-                _ => 0,
-            })
-            .sum::<usize>();
-        let history = request
-            .action
-            .as_ref()
-            .and_then(|action| action.action.as_ref())
-            .and_then(|action| match action {
-                pb::conversation_action::Action::UserMessageAction(action) => {
-                    action.conversation_history.as_ref()
-                }
-                _ => None,
-            });
-        let summary = serde_json::json!({
-            "checkpoint_root_count": request.conversation_state.as_ref().map_or(0, |state| state.root_prompt_messages_json.len()),
-            "checkpoint_turn_count": request.conversation_state.as_ref().map_or(0, |state| state.turns.len()),
-            "conversation_history_message_count": history.map_or(0, |history| history.messages.len()),
-            "hydrated_message_count": hydrated_messages.len(),
-            "hydrated_image_count": hydrated_images,
-            "selected_source": "root_prompt_messages_json",
-        });
-        let encoded = serde_json::to_vec(&summary)?;
-        trace.artifact("history_projection", "byok_server", &encoded, summary);
-    }
-    let mut request_context = context::hydrate(request, context_sync).await?;
-    if let Some(rules_dir) = local_rules_dir {
+    record_history_projection(request, base_messages.as_deref(), dependencies.blob_sync)?;
+    let mut request_context = context::hydrate(request, dependencies.context_sync).await?;
+    if let Some(rules_dir) = dependencies.local_rules_dir {
         context::merge_local_rules(&mut request_context, rules_dir);
     }
     let request_context = request_context;
-    let ActionProjection {
-        mode: mode_number,
-        mut turn_user,
-        action_context,
-        mut event_id,
-        input_id,
-        mut starts_turn,
-        compacting,
-        background_completion,
-    } = action(request)?;
+    let mut projection = action(request)?;
     let checkpoint_mode = if request.subagent_type_name.is_some() {
         Mode::Subagent
     } else {
-        mode_from_proto(mode_number)?
+        mode_from_proto(projection.mode)?
     };
+    let compiled = configure_model_and_prompt(
+        request,
+        &request_context,
+        checkpoint_mode,
+        projection.compacting,
+        &dependencies,
+    )
+    .await?;
+    let skip_model = apply_goal_continuation(
+        request,
+        &conversation_id,
+        dependencies.checkpoint,
+        &compiled.checkpoint_prompt,
+        &mut projection,
+    );
+    let base_checkpoint_id = anchor_checkpoint_root(
+        dependencies.store,
+        &conversation_id,
+        &mut base_messages,
+        projection.input_id.as_deref(),
+    )
+    .await?;
+    let (base_checkpoint_id, initial_messages) = compile_initial_messages(
+        CompileMessagesContext {
+            conversation_id: &conversation_id,
+            checkpoint_mode,
+            base_checkpoint_id,
+            base_messages: base_messages.as_deref().unwrap_or_default(),
+            request_context: &request_context,
+            model: &compiled.model,
+            subagent_model_choices: &compiled.subagent_model_choices,
+        },
+        &mut projection,
+        &dependencies,
+    )
+    .await?;
+    let run_action = determine_run_action(request, &projection)?;
+    let exec = exec_context(ExecContextInput {
+        request,
+        request_context: &request_context,
+        conversation_id: &conversation_id,
+        model: &compiled.model,
+        subagent_models: dependencies.subagent_models.clone(),
+        subagent_model_choices: compiled.subagent_model_choices,
+        subagents_disabled: compiled.subagents_disabled,
+        overrides: &compiled.subagent_model_overrides,
+        goal: dependencies.checkpoint.goal().clone(),
+    })?;
+    Ok((
+        PreparedRun {
+            run_id,
+            cursor_request_id: Some(request_id.into()),
+            conversation_id,
+            kind: RunKind::Root,
+            model: compiled.model,
+            prompt: compiled.prompt,
+            initial_messages,
+            action: run_action,
+            base_checkpoint_id,
+        },
+        CursorRunContext {
+            request_id: request_id.into(),
+            mode: projection.mode,
+            turn_user: projection.turn_user,
+            exec,
+            dynamic_tools: compiled
+                .dynamic
+                .into_iter()
+                .map(|(name, (wire, _))| (name, wire))
+                .collect(),
+            checkpoint_prompt: compiled.checkpoint_prompt,
+            compacting: projection.compacting,
+            background_completion: projection.background_completion,
+            skip_model,
+        },
+    ))
+}
+
+fn record_history_projection(
+    request: &pb::AgentRunRequest,
+    base_messages: Option<&[CanonicalMessage]>,
+    blob_sync: &BlobSynchronizer,
+) -> Result<()> {
+    let Some(trace) = blob_sync.trace() else {
+        return Ok(());
+    };
+    let hydrated_messages = base_messages.unwrap_or_default();
+    let hydrated_images = hydrated_messages
+        .iter()
+        .map(|message| match &message.content {
+            MessageContent::Parts { parts } => parts
+                .iter()
+                .filter(|part| matches!(part, ContentPart::Image { .. }))
+                .count(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    let history = request
+        .action
+        .as_ref()
+        .and_then(|action| action.action.as_ref())
+        .and_then(|action| match action {
+            pb::conversation_action::Action::UserMessageAction(action) => {
+                action.conversation_history.as_ref()
+            }
+            _ => None,
+        });
+    let summary = serde_json::json!({
+        "checkpoint_root_count": request.conversation_state.as_ref().map_or(0, |state| state.root_prompt_messages_json.len()),
+        "checkpoint_turn_count": request.conversation_state.as_ref().map_or(0, |state| state.turns.len()),
+        "conversation_history_message_count": history.map_or(0, |history| history.messages.len()),
+        "hydrated_message_count": hydrated_messages.len(),
+        "hydrated_image_count": hydrated_images,
+        "selected_source": "root_prompt_messages_json",
+    });
+    let encoded = serde_json::to_vec(&summary)?;
+    trace.artifact("history_projection", "byok_server", &encoded, summary);
+    Ok(())
+}
+
+async fn configure_model_and_prompt(
+    request: &pb::AgentRunRequest,
+    request_context: &pb::RequestContext,
+    checkpoint_mode: Mode,
+    compacting: bool,
+    dependencies: &PrepareDependencies<'_>,
+) -> Result<CompiledModelPrompt> {
     let mut model = model::requested_model(request)?;
-    if let Some(configured_model) = store.model(&model.model_id).await? {
+    if let Some(configured_model) = dependencies.store.model(&model.model_id).await? {
         configured_model.configure(&mut model);
     }
-    if let Some(selection) = subagent_model {
+    if let Some(selection) = dependencies.subagent_model {
         // `configure` filled saved defaults; the parent's Task selection is
         // more specific and must win for the child run.
         apply_subagent_model(&mut model, selection);
     }
-    let dynamic = context::dynamic_mcp(request, &request_context)?;
+    let dynamic = context::dynamic_mcp(request, request_context)?;
     let subagent_model_overrides = model::overrides(request)?;
     let subagents_disabled = !subagent_model_overrides.is_empty()
         && subagent_model_overrides.iter().all(|(_, selection)| {
@@ -166,11 +283,11 @@ pub(crate) async fn prepare(
         });
     let subagent_model_choices =
         if !compacting && request.subagent_type_name.is_none() && !subagents_disabled {
-            SubagentModelChoices::from_models(&store.models().await?)
+            SubagentModelChoices::from_models(&dependencies.store.models().await?)
         } else {
             SubagentModelChoices::default()
         };
-    let mut checkpoint_prompt = compiler.prompt_spec(
+    let mut checkpoint_prompt = dependencies.compiler.prompt_spec(
         checkpoint_mode,
         &model,
         &dynamic
@@ -179,133 +296,183 @@ pub(crate) async fn prepare(
             .collect::<Vec<_>>(),
         request.suppress_subagent_progress_update_tool == Some(true),
     )?;
-    if checkpoint_mode != Mode::Compaction && context::meta_tools_enabled(&request_context) {
-        compiler.ensure_mcp_discovery_tool(&mut checkpoint_prompt);
+    if checkpoint_mode != Mode::Compaction && context::meta_tools_enabled(request_context) {
+        dependencies
+            .compiler
+            .ensure_mcp_discovery_tool(&mut checkpoint_prompt);
     }
     if subagents_disabled {
         checkpoint_prompt.tools.retain(|tool| tool.name != "Task");
     }
     let prompt = if compacting {
-        compiler.prompt_spec(Mode::Compaction, &model, &[], false)?
+        dependencies
+            .compiler
+            .prompt_spec(Mode::Compaction, &model, &[], false)?
     } else {
         checkpoint_prompt.clone()
     };
-    let mut skip_model = false;
-    if is_goal_continuation(request) {
-        let todo_tool = checkpoint_prompt
-            .tools
-            .iter()
-            .find(|tool| tool.name == "TodoWrite")
-            .map(|tool| tool.name.as_str());
-        let update_tool = checkpoint_prompt
-            .tools
-            .iter()
-            .find(|tool| tool.name == "UpdateGoal")
-            .map(|tool| tool.name.as_str());
-        match checkpoint.goal().begin_continuation(
-            conversation_id.as_str(),
-            request.agent_session_id.as_deref(),
-            crate::cursor::tools::runtime::now_ms(),
-        ) {
-            Continuation::Continue(state) => {
-                let message_id = Uuid::new_v4().to_string();
-                let text = goal::continuation::prompt(&state, todo_tool, update_tool);
-                turn_user = Some(pb::UserMessage {
-                    text,
-                    message_id: message_id.clone(),
-                    mode: mode_number,
-                    is_simulated_msg: Some(true),
-                    simulated_msg_reason: Some(pb::SimulatedMsgReason::GoalContinuation as i32),
-                    ..Default::default()
-                });
-                event_id = Some(message_id);
-                starts_turn = true;
-            }
-            Continuation::Paused | Continuation::Unavailable => skip_model = true,
-        }
+    Ok(CompiledModelPrompt {
+        model,
+        prompt,
+        checkpoint_prompt,
+        dynamic,
+        subagent_model_overrides,
+        subagents_disabled,
+        subagent_model_choices,
+    })
+}
+
+fn apply_goal_continuation(
+    request: &pb::AgentRunRequest,
+    conversation_id: &ConversationId,
+    checkpoint: &CheckpointBuilder,
+    checkpoint_prompt: &PromptSpec,
+    projection: &mut ActionProjection,
+) -> bool {
+    if !is_goal_continuation(request) {
+        return false;
     }
+    let todo_tool = checkpoint_prompt
+        .tools
+        .iter()
+        .find(|tool| tool.name == "TodoWrite")
+        .map(|tool| tool.name.as_str());
+    let update_tool = checkpoint_prompt
+        .tools
+        .iter()
+        .find(|tool| tool.name == "UpdateGoal")
+        .map(|tool| tool.name.as_str());
+    match checkpoint.goal().begin_continuation(
+        conversation_id.as_str(),
+        request.agent_session_id.as_deref(),
+        crate::cursor::tools::runtime::now_ms(),
+    ) {
+        Continuation::Continue(state) => {
+            let message_id = Uuid::new_v4().to_string();
+            let text = goal::continuation::prompt(&state, todo_tool, update_tool);
+            projection.turn_user = Some(pb::UserMessage {
+                text,
+                message_id: message_id.clone(),
+                mode: projection.mode,
+                is_simulated_msg: Some(true),
+                simulated_msg_reason: Some(pb::SimulatedMsgReason::GoalContinuation as i32),
+                ..Default::default()
+            });
+            projection.event_id = Some(message_id);
+            projection.starts_turn = true;
+            false
+        }
+        Continuation::Paused | Continuation::Unavailable => true,
+    }
+}
+
+async fn anchor_checkpoint_root(
+    store: &Store,
+    conversation_id: &ConversationId,
+    base_messages: &mut Option<Vec<CanonicalMessage>>,
+    input_id: Option<&str>,
+) -> Result<CheckpointId> {
     let proposed_base_checkpoint_id = match base_messages.as_mut() {
         Some(messages) if !messages.is_empty() => {
             validate_prompt_root(messages)?;
             messages.retain(|message| {
                 !(message.role == Role::System && message.origin == Origin::Prompt)
             });
-            store.import_checkpoint(&conversation_id, messages).await?
+            store.import_checkpoint(conversation_id, messages).await?
         }
-        Some(_) | None => store.ensure_conversation(&conversation_id).await?,
+        Some(_) | None => store.ensure_conversation(conversation_id).await?,
     };
-    let base_checkpoint_id = match input_id.as_deref() {
+    match input_id {
         Some(input_id) => {
             store
-                .anchor_input(&conversation_id, input_id, proposed_base_checkpoint_id)
-                .await?
+                .anchor_input(conversation_id, input_id, proposed_base_checkpoint_id)
+                .await
         }
-        None => proposed_base_checkpoint_id,
-    };
-    let mut projected_user_context = if input_id.is_some() && !compacting && !background_completion
+        None => Ok(proposed_base_checkpoint_id),
+    }
+}
+
+async fn compile_initial_messages(
+    ctx: CompileMessagesContext<'_>,
+    projection: &mut ActionProjection,
+    dependencies: &PrepareDependencies<'_>,
+) -> Result<(CheckpointId, Vec<CanonicalMessage>)> {
+    let mut projected_user_context = if projection.input_id.is_some()
+        && !projection.compacting
+        && !projection.background_completion
     {
         break_messages::compile_request_context(
             "identity",
-            &request_context,
-            base_messages.as_deref().unwrap_or_default(),
-            model.context_window_tokens,
-            &subagent_model_choices,
+            ctx.request_context,
+            ctx.base_messages,
+            ctx.model.context_window_tokens,
+            ctx.subagent_model_choices,
         )?
     } else {
         None
     };
-    if event_id.is_none() {
-        if let (Some(input_id), Some(user)) = (input_id.as_deref(), turn_user.as_ref()) {
-            event_id = Some(
+    if projection.event_id.is_none() {
+        if let (Some(input_id), Some(user)) = (
+            projection.input_id.as_deref(),
+            projection.turn_user.as_ref(),
+        ) {
+            projection.event_id = Some(
                 break_messages::user_event_id(
                     input_id,
-                    checkpoint_mode,
+                    ctx.checkpoint_mode,
                     user,
-                    &request_context,
-                    &action_context,
+                    ctx.request_context,
+                    &projection.action_context,
                     projected_user_context
                         .as_ref()
                         .map(|message| &message.content),
-                    compiler,
-                    blob_sync,
+                    dependencies.compiler,
+                    dependencies.blob_sync,
                 )
                 .await?,
             );
         }
     }
-    let existing_runtime = match event_id.as_deref() {
+    let existing_runtime = match projection.event_id.as_deref() {
         Some(event_id) => {
-            store
-                .message(&conversation_id, &format!("runtime:{event_id}"))
+            dependencies
+                .store
+                .message(ctx.conversation_id, &format!("runtime:{event_id}"))
                 .await?
         }
-        _ => None,
+        None => None,
     };
-    let request_context_message = match event_id.as_deref() {
-        Some(event_id) if !compacting && !background_completion => {
+    let request_context_message = match projection.event_id.as_deref() {
+        Some(event_id) if !projection.compacting && !projection.background_completion => {
             let message_id = format!("request-context:{event_id}");
-            match store.message(&conversation_id, &message_id).await? {
+            match dependencies
+                .store
+                .message(ctx.conversation_id, &message_id)
+                .await?
+            {
                 Some(message) => Some(message),
-                None if input_id.is_some() => projected_user_context.take().map(|mut message| {
-                    message.message_id = message_id;
-                    message
-                }),
+                None if projection.input_id.is_some() => {
+                    projected_user_context.take().map(|mut message| {
+                        message.message_id = message_id;
+                        message
+                    })
+                }
                 None => break_messages::compile_request_context(
                     event_id,
-                    &request_context,
-                    base_messages.as_deref().unwrap_or_default(),
-                    model.context_window_tokens,
-                    &subagent_model_choices,
+                    ctx.request_context,
+                    ctx.base_messages,
+                    ctx.model.context_window_tokens,
+                    ctx.subagent_model_choices,
                 )?,
             }
         }
         _ => None,
     };
-    let mut initial_messages = if compacting {
+    let mut initial_messages = if projection.compacting {
         Vec::new()
     } else {
-        match (turn_user.clone(), event_id) {
-            (Some(mut user), Some(event_id)) if background_completion => {
+        match (projection.turn_user.clone(), projection.event_id.take()) {
+            (Some(mut user), Some(event_id)) if projection.background_completion => {
                 let (message, text) = match existing_runtime {
                     Some(message) => {
                         let text = runtime_message_text(&message)?;
@@ -315,15 +482,15 @@ pub(crate) async fn prepare(
                         break_messages::compile_background(
                             event_id,
                             &user,
-                            &request_context,
-                            &action_context,
-                            blob_sync,
+                            ctx.request_context,
+                            &projection.action_context,
+                            dependencies.blob_sync,
                         )
                         .await?
                     }
                 };
                 user.text = text;
-                turn_user = Some(user);
+                projection.turn_user = Some(user);
                 vec![message]
             }
             (Some(user), Some(event_id)) => {
@@ -332,12 +499,12 @@ pub(crate) async fn prepare(
                     None => {
                         break_messages::compile(
                             event_id,
-                            checkpoint_mode,
+                            ctx.checkpoint_mode,
                             &user,
-                            &request_context,
-                            &action_context,
-                            compiler,
-                            blob_sync,
+                            ctx.request_context,
+                            &projection.action_context,
+                            dependencies.compiler,
+                            dependencies.blob_sync,
                         )
                         .await?
                     }
@@ -355,70 +522,44 @@ pub(crate) async fn prepare(
             }
         }
     };
-    let (base_checkpoint_id, reused) = store
-        .match_checkpoint_prefix(&conversation_id, base_checkpoint_id, &initial_messages)
+    let (base_checkpoint_id, reused) = dependencies
+        .store
+        .match_checkpoint_prefix(
+            ctx.conversation_id,
+            ctx.base_checkpoint_id,
+            &initial_messages,
+        )
         .await?;
     initial_messages.drain(..reused);
-    let action = if compacting {
-        RunAction::Compact
-    } else if starts_turn {
-        RunAction::Start
-    } else {
-        let pending_tool_round = match request
-            .conversation_state
-            .as_ref()
-            .map(|state| state.pending_tool_calls.as_slice())
-            .unwrap_or_default()
-        {
-            [] => None,
-            [pending] => Some(messages::decode_pending(pending)?),
-            pending => {
-                return Err(Error::Protocol(format!(
-                    "Cursor resume contains {} pending assistant messages",
-                    pending.len()
-                )))
-            }
-        };
-        RunAction::Resume { pending_tool_round }
+    Ok((base_checkpoint_id, initial_messages))
+}
+
+fn determine_run_action(
+    request: &pb::AgentRunRequest,
+    projection: &ActionProjection,
+) -> Result<RunAction> {
+    if projection.compacting {
+        return Ok(RunAction::Compact);
+    }
+    if projection.starts_turn {
+        return Ok(RunAction::Start);
+    }
+    let pending_tool_round = match request
+        .conversation_state
+        .as_ref()
+        .map(|state| state.pending_tool_calls.as_slice())
+        .unwrap_or_default()
+    {
+        [] => None,
+        [pending] => Some(messages::decode_pending(pending)?),
+        pending => {
+            return Err(Error::Protocol(format!(
+                "Cursor resume contains {} pending assistant messages",
+                pending.len()
+            )))
+        }
     };
-    let exec = exec_context(
-        request,
-        &request_context,
-        &conversation_id,
-        &model,
-        subagent_models.clone(),
-        subagent_model_choices.clone(),
-        subagents_disabled,
-        &subagent_model_overrides,
-        checkpoint.goal().clone(),
-    )?;
-    Ok((
-        PreparedRun {
-            run_id,
-            cursor_request_id: Some(request_id.into()),
-            conversation_id,
-            kind: RunKind::Root,
-            model,
-            prompt,
-            initial_messages,
-            action,
-            base_checkpoint_id,
-        },
-        CursorRunContext {
-            request_id: request_id.into(),
-            mode: mode_number,
-            turn_user,
-            exec,
-            dynamic_tools: dynamic
-                .into_iter()
-                .map(|(name, (wire, _))| (name, wire))
-                .collect(),
-            checkpoint_prompt,
-            compacting,
-            background_completion,
-            skip_model,
-        },
-    ))
+    Ok(RunAction::Resume { pending_tool_round })
 }
 
 fn runtime_message_text(message: &CanonicalMessage) -> Result<String> {
@@ -628,21 +769,18 @@ pub(super) fn mode_from_proto(mode: i32) -> Result<Mode> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec_context(
-    request: &pb::AgentRunRequest,
-    request_context: &pb::RequestContext,
-    conversation_id: &ConversationId,
-    model: &ModelSpec,
-    subagent_models: SubagentModelRegistry,
-    subagent_model_choices: SubagentModelChoices,
-    subagents_disabled: bool,
-    overrides: &[(
-        crate::model::SubagentKind,
-        crate::model::SubagentModelOverride,
-    )],
-    goal: GoalHandle,
-) -> Result<ExecContext> {
+fn exec_context(input: ExecContextInput<'_>) -> Result<ExecContext> {
+    let ExecContextInput {
+        request,
+        request_context,
+        conversation_id,
+        model,
+        subagent_models,
+        subagent_model_choices,
+        subagents_disabled,
+        overrides,
+        goal,
+    } = input;
     let subagent_overrides = overrides
         .iter()
         .map(|(kind, value)| {
@@ -752,7 +890,6 @@ mod tests {
             latency,
             max_output_tokens: None,
             context_window_tokens,
-            supports_image_generation: false,
             extra_params: serde_json::json!({}),
         }
     }
@@ -830,17 +967,18 @@ mod tests {
             ..Default::default()
         };
         let model = ModelSpec::new("test-model");
-        let exec = exec_context(
-            &request,
-            &request_context,
-            &ConversationId::new("conv-1"),
-            &model,
-            SubagentModelRegistry::default(),
-            SubagentModelChoices::default(),
-            false,
-            &[],
-            GoalHandle::default(),
-        )
+        let conversation_id = ConversationId::new("conv-1");
+        let exec = exec_context(ExecContextInput {
+            request: &request,
+            request_context: &request_context,
+            conversation_id: &conversation_id,
+            model: &model,
+            subagent_models: SubagentModelRegistry::default(),
+            subagent_model_choices: SubagentModelChoices::default(),
+            subagents_disabled: false,
+            overrides: &[],
+            goal: GoalHandle::default(),
+        })
         .unwrap();
 
         assert_eq!(

@@ -7,6 +7,7 @@ use crate::{
     cursor::{
         prompting::{fold_derived_state, fold_derived_state_from, DerivedState},
         protocol::proto::agent::v1 as pb,
+        tools::kind::BuiltinTool,
     },
     model::{CanonicalMessage, MessageContent},
     store::BlobId,
@@ -169,7 +170,7 @@ pub(super) fn update_current_step_state(
             continue;
         };
         for call in tool_calls {
-            if normalize(&call.name) != "updatecurrentstep" {
+            if BuiltinTool::parse(&call.name) != Some(BuiltinTool::UpdateCurrentStep) {
                 continue;
             }
             if let (Some(step), Some(message_index)) = (
@@ -212,11 +213,4 @@ fn update_message_index(output: &str) -> Option<u32> {
         .and_then(|success| success.get("message_index"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|index| u32::try_from(index).ok())
-}
-
-fn normalize(name: &str) -> String {
-    name.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }

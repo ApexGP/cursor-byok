@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::{ProviderConfig, ProviderKind},
+    config::ProviderConfig,
     model::{ModelInvocation, ModelLatency, NewLlmCall, ProviderType},
     store::Store,
     Error, Result,
@@ -53,7 +53,7 @@ impl Provider for ProviderRouter {
         Box::pin(try_stream! {
             let selected = invocation.request.model.model_id.clone();
             let mut routed = invocation.clone();
-            let model = store.model(&selected).await?.ok_or_else(|| Error::Provider(format!("unknown model: {selected}")))?;
+            let model = store.model(&selected).await?.ok_or_else(|| Error::provider(format!("unknown model: {selected}")))?;
             let provider_type = model.provider_type();
             let request_url = model.request_url()?;
             model.configure(&mut routed.request.model);
@@ -66,7 +66,7 @@ impl Provider for ProviderRouter {
             let recorder = start_recorder(&store, &invocation, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
             let _cancel_on_drop = recorder.cancel_on_drop();
             let config = ProviderConfig {
-                kind: provider_kind(provider_type),
+                kind: provider_type,
                 request_url,
                 api_key: model.api_key.clone(),
                 custom_headers: if model.custom_headers_enabled {
@@ -79,7 +79,6 @@ impl Provider for ProviderRouter {
                 },
                 max_output_tokens: model.max_output_tokens(),
                 request_timeout,
-                allowed_body_fields: None,
             };
             let client = clients.provider_client(request_timeout).await?;
             let provider = build_observed(&config, recorder.clone(), client)?;
@@ -207,17 +206,9 @@ async fn finish_stream(recorder: &CallRecorder, cancellation: &CancellationToken
     if cancellation.is_cancelled() {
         recorder.cancelled().await
     } else {
-        let error = Error::Provider("provider stream ended without Done".into());
+        let error = Error::provider("provider stream ended without Done");
         recorder.failed(&error).await?;
         Err(error)
-    }
-}
-
-fn provider_kind(provider_type: ProviderType) -> ProviderKind {
-    match provider_type {
-        ProviderType::OpenAiChat => ProviderKind::OpenAiChat,
-        ProviderType::OpenAiResponses => ProviderKind::OpenAiResponses,
-        ProviderType::Anthropic => ProviderKind::Anthropic,
     }
 }
 
@@ -229,7 +220,7 @@ async fn next_provider_event(
 }
 
 fn stream_idle_timeout_error(idle_timeout: Duration) -> Error {
-    Error::Provider(format!(
+    Error::provider(format!(
         "provider stream idle timeout: no events received for {} seconds ({} minutes)",
         idle_timeout.as_secs(),
         idle_timeout.as_secs() / 60
@@ -237,7 +228,7 @@ fn stream_idle_timeout_error(idle_timeout: Duration) -> Error {
 }
 
 fn request_timeout_error(request_timeout: Duration) -> Error {
-    Error::Provider(format!(
+    Error::provider(format!(
         "provider request timed out after {} seconds ({} minutes)",
         request_timeout.as_secs(),
         request_timeout.as_secs() / 60
@@ -247,7 +238,7 @@ fn request_timeout_error(request_timeout: Duration) -> Error {
 fn normalize_provider_stream_error(error: Error, request_timeout: Duration) -> Error {
     match error {
         Error::Http(source) if source.is_timeout() => request_timeout_error(request_timeout),
-        Error::Http(source) if source.is_body() => Error::Provider(format!(
+        Error::Http(source) if source.is_body() => Error::provider(format!(
             "provider stream transport failed while reading the response body: {}",
             root_error_message(&source)
         )),
@@ -309,13 +300,13 @@ fn build_inner(
             .build()?,
     };
     let provider: Arc<dyn Provider> = match config.kind {
-        ProviderKind::OpenAiChat => {
+        ProviderType::OpenAiChat => {
             Arc::new(OpenAiChatProvider::new(client, config.clone()).with_recorder(recorder))
         }
-        ProviderKind::OpenAiResponses => {
+        ProviderType::OpenAiResponses => {
             Arc::new(OpenAiResponsesProvider::new(client, config.clone()).with_recorder(recorder))
         }
-        ProviderKind::Anthropic => {
+        ProviderType::Anthropic => {
             Arc::new(AnthropicProvider::new(client, config.clone()).with_recorder(recorder))
         }
     };
@@ -357,7 +348,9 @@ mod tests {
 
     #[test]
     fn timeout_errors_state_the_boundary_and_duration() {
-        let Error::Provider(idle) = stream_idle_timeout_error(Duration::from_secs(30 * 60)) else {
+        let Error::Provider { message: idle, .. } =
+            stream_idle_timeout_error(Duration::from_secs(30 * 60))
+        else {
             panic!("idle timeout must be a provider error");
         };
         assert_eq!(
@@ -365,7 +358,10 @@ mod tests {
             "provider stream idle timeout: no events received for 1800 seconds (30 minutes)"
         );
 
-        let Error::Provider(request) = request_timeout_error(Duration::from_secs(60 * 60)) else {
+        let Error::Provider {
+            message: request, ..
+        } = request_timeout_error(Duration::from_secs(60 * 60))
+        else {
             panic!("request timeout must be a provider error");
         };
         assert_eq!(

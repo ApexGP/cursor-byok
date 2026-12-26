@@ -1,52 +1,41 @@
 //! Converts runtime events into live Cursor server messages.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
-use crate::{
-    cursor::{protocol::proto::agent::v1 as pb, tools::codec},
-    model::Usage,
-    provider::ModelEvent,
-    Result,
-};
+use crate::{cursor::protocol::proto::agent::v1 as pb, model::Usage};
 
-pub fn response_event(
-    event: &ModelEvent,
-    model_call_id: &str,
-    dynamic_mcp: &BTreeMap<String, pb::McpToolDefinition>,
-) -> Result<Option<pb::AgentServerMessage>> {
-    use pb::interaction_update::Message;
-    let message = match event {
-        ModelEvent::TextDelta(text) => Message::TextDelta(pb::TextDeltaUpdate {
-            text: text.clone(),
+pub fn text_delta(text: String) -> pb::AgentServerMessage {
+    server_interaction(pb::interaction_update::Message::TextDelta(
+        pb::TextDeltaUpdate {
+            text,
             is_server_notice: false,
-        }),
-        ModelEvent::ThinkingDelta(text) => Message::ThinkingDelta(pb::ThinkingDeltaUpdate {
-            text: text.clone(),
+        },
+    ))
+}
+
+pub fn thinking_delta(text: String) -> pb::AgentServerMessage {
+    server_interaction(pb::interaction_update::Message::ThinkingDelta(
+        pb::ThinkingDeltaUpdate {
+            text,
             thinking_style: Some(pb::ThinkingStyle::Default as i32),
-        }),
-        ModelEvent::ToolCallStart { call_id, name, .. } => {
-            Message::PartialToolCall(pb::PartialToolCallUpdate {
-                call_id: call_id.clone(),
-                tool_call: Some(match dynamic_mcp.get(name) {
-                    Some(definition) => codec::dynamic_mcp_placeholder(definition, call_id),
-                    None => codec::tool_placeholder(name, call_id)?,
-                }),
-                args_text_delta: String::new(),
-                model_call_id: model_call_id.into(),
-            })
-        }
-        ModelEvent::ToolCallArgumentsDelta { .. } => return Ok(None),
-        ModelEvent::ToolCallEnd { .. }
-        | ModelEvent::Start { .. }
-        | ModelEvent::TextStart
-        | ModelEvent::TextEnd
-        | ModelEvent::ThinkingStart
-        | ModelEvent::ThinkingEnd
-        | ModelEvent::ProviderReplayState(_)
-        | ModelEvent::Usage(_)
-        | ModelEvent::Done(_) => return Ok(None),
-    };
-    Ok(Some(server_interaction(message)))
+        },
+    ))
+}
+
+pub fn partial_tool_call(
+    call_id: String,
+    tool_call: pb::ToolCall,
+    args_text_delta: String,
+    model_call_id: String,
+) -> pb::AgentServerMessage {
+    server_interaction(pb::interaction_update::Message::PartialToolCall(
+        pb::PartialToolCallUpdate {
+            call_id,
+            tool_call: Some(tool_call),
+            args_text_delta,
+            model_call_id,
+        },
+    ))
 }
 
 pub fn thinking_completed(elapsed: Duration) -> pb::AgentServerMessage {

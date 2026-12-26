@@ -96,7 +96,7 @@ pub(super) async fn molten_backend_platform(expected: &str) -> Result<Option<boo
         .output()
         .await?;
     if !output.status.success() {
-        return Err(Error::Config(
+        return Err(Error::Process(
             "failed to inspect the Cursor environment".into(),
         ));
     }
@@ -148,7 +148,7 @@ pub(super) async fn backend_override_platform() -> Result<Option<String>> {
         .output()
         .await?;
     if !output.status.success() {
-        return Err(Error::Config(
+        return Err(Error::Process(
             "failed to inspect the Cursor command line".into(),
         ));
     }
@@ -213,7 +213,7 @@ async fn process_running(name: &str) -> Result<bool> {
             Ok(false)
         }
         Some(1) => Ok(false),
-        _ => Err(Error::Config(format!(
+        _ => Err(Error::Process(format!(
             "failed to inspect the {name} process"
         ))),
     }
@@ -281,7 +281,7 @@ async fn terminate_unix_process_forcefully(name: &str) -> Result<()> {
     if terminated.success() || terminated.code() == Some(1) {
         Ok(())
     } else {
-        Err(Error::Config(format!(
+        Err(Error::Process(format!(
             "failed to force-terminate the {name} process"
         )))
     }
@@ -295,7 +295,7 @@ async fn terminate_unix_process(name: &str) -> Result<()> {
     if terminated.success() || terminated.code() == Some(1) {
         Ok(())
     } else {
-        Err(Error::Config(format!(
+        Err(Error::Process(format!(
             "failed to terminate the {name} process"
         )))
     }
@@ -323,7 +323,7 @@ pub(super) async fn launch_platform_cursor(
     if status.success() {
         Ok(())
     } else {
-        Err(Error::Config(format!(
+        Err(Error::Process(format!(
             "failed to launch Cursor with the local backend ({status})"
         )))
     }
@@ -343,7 +343,7 @@ pub(super) async fn launch_platform_cursor(
         .stderr(Stdio::null());
     let mut child = command
         .spawn()
-        .map_err(|error| Error::Config(format!("failed to launch Cursor: {error}")))?;
+        .map_err(|error| Error::Process(format!("failed to launch Cursor: {error}")))?;
     tokio::spawn(async move {
         let _ = child.wait().await;
     });

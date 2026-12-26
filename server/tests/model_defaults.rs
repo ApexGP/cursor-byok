@@ -48,9 +48,13 @@ async fn setup() -> (axum::Router, cursor_server::store::Store, tempfile::TempDi
     let (directory, store) = fixtures::temp_store().await;
     store.create_model(&model_input()).await.unwrap();
     let provider = Arc::new(fake_provider::FakeProvider::default());
-    let control =
-        control::ControlService::new(store.clone(), provider, NetworkClients::new(store.clone()))
-            .unwrap();
+    let control = control::ControlService::new(
+        store.clone(),
+        provider,
+        NetworkClients::new(store.clone()),
+        None,
+    )
+    .unwrap();
     (control::api_router(control), store, directory)
 }
 

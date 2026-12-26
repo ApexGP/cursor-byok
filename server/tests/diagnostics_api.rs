@@ -46,9 +46,13 @@ async fn setup(
             .with_error("sync", "database is locked"),
     );
     let provider = Arc::new(fake_provider::FakeProvider::default());
-    let control =
-        ControlService::new(store.clone(), provider, NetworkClients::new(store.clone())).unwrap();
-    control.set_diagnostics(hub.clone());
+    let control = ControlService::new(
+        store.clone(),
+        provider,
+        NetworkClients::new(store.clone()),
+        Some(hub.clone()),
+    )
+    .unwrap();
     (control::api_router(control), store, directory, hub)
 }
 
@@ -271,4 +275,29 @@ async fn dismiss_hides_the_report() {
     .await;
     let reports: Value = serde_json::from_str(&list).unwrap();
     assert!(reports.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_report_endpoints_return_not_found() {
+    let (router, _store, _directory, _hub) =
+        setup(Some("https://diag.example/upload".into())).await;
+
+    for (method, path) in [
+        ("GET", "/__byok-api__/api/diagnostics/reports/r-missing"),
+        (
+            "POST",
+            "/__byok-api__/api/diagnostics/reports/r-missing/issue",
+        ),
+        (
+            "POST",
+            "/__byok-api__/api/diagnostics/reports/r-missing/dismiss",
+        ),
+    ] {
+        let (status, _) = send(router.clone(), method, path, json!({})).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{method} {path} must return 404"
+        );
+    }
 }

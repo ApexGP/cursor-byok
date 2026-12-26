@@ -499,7 +499,7 @@ fn dynamic_mcp_tool_cannot_replace_a_mode_tool() {
 }
 
 #[test]
-fn image_generation_capability_controls_only_the_generate_image_definition() {
+fn compiled_prompt_spec_omits_generate_image() {
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("prompt/cursor")
@@ -507,21 +507,11 @@ fn image_generation_capability_controls_only_the_generate_image_definition() {
     )
     .unwrap();
     let compiler = PromptCompiler::new(assets);
-    let without = compiler
+    let spec = compiler
         .prompt_spec(Mode::Agent, &ModelSpec::new("model"), &[], false)
         .unwrap();
-    let mut model = ModelSpec::new("model");
-    model.supports_image_generation = true;
-    let with = compiler
-        .prompt_spec(Mode::Agent, &model, &[], false)
-        .unwrap();
 
-    assert!(!without
-        .tools
-        .iter()
-        .any(|tool| tool.name == "GenerateImage"));
-    assert!(with.tools.iter().any(|tool| tool.name == "GenerateImage"));
-    assert_eq!(with.tools.len(), without.tools.len() + 1);
+    assert!(!spec.tools.iter().any(|tool| tool.name == "GenerateImage"));
 }
 
 #[test]

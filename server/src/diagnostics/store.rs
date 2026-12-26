@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -201,17 +202,17 @@ impl DiagnosticsHub {
 
         let now = Utc::now();
         let mut persisted = load_events(&config.data_dir).await;
-        prune_persisted(&mut persisted, now, &config);
         let redactor = Redactor::new();
         for record in persisted.values_mut() {
             record.event = redact_event(&redactor, record.event.clone());
         }
+        let events_bytes = prune_and_serialize_events(&mut persisted, now, &config);
         let mut dismissed = load_dismissed(&config.data_dir).await;
         prune_dismissed(&mut dismissed, now);
 
         // Compaction failures are non-fatal: the hub can still serve reports from
         // memory and the writer retries on later updates.
-        if let Err(error) = write_events_file(&config.data_dir, &persisted).await {
+        if let Err(error) = write_events_bytes(&config.data_dir, events_bytes).await {
             tracing::warn!(%error, "failed to compact diagnostics events at startup");
         }
         if let Err(error) = write_dismissed_file(&config.data_dir, &dismissed).await {
@@ -331,7 +332,7 @@ impl DiagnosticsHub {
             let report = state
                 .reports
                 .get(report_id)
-                .ok_or_else(|| Error::Store(format!("diagnostic report not found: {report_id}")))?;
+                .ok_or_else(|| Error::NotFound(format!("diagnostic report {report_id}")))?;
             let fingerprint = report.fingerprint.clone();
             let severity = report.event.severity;
             state.dismissed.insert(
@@ -506,38 +507,69 @@ fn prune_state(state: &mut State, now: DateTime<Utc>, config: &DiagnosticsConfig
     prune_dismissed(&mut state.dismissed, now);
 }
 
-fn prune_persisted(
+fn prune_and_serialize_events(
     records: &mut BTreeMap<String, PersistedEvent>,
     now: DateTime<Utc>,
     config: &DiagnosticsConfig,
-) {
+) -> Vec<u8> {
+    prune_and_serialize_events_with_limit(records, now, config, EVENTS_FILE_LIMIT_BYTES)
+}
+
+fn prune_and_serialize_events_with_limit(
+    records: &mut BTreeMap<String, PersistedEvent>,
+    now: DateTime<Utc>,
+    config: &DiagnosticsConfig,
+    limit_bytes: usize,
+) -> Vec<u8> {
     let retention_ms = i64::from(config.retention_days) * 24 * 60 * 60 * 1000;
     let cutoff = now.timestamp_millis() - retention_ms;
     records.retain(|_, record| record.last_seen.timestamp_millis() >= cutoff);
 
-    while records.len() > config.max_events {
-        remove_oldest(records);
-    }
-    while !records.is_empty() && serialized_events_len(records) > EVENTS_FILE_LIMIT_BYTES {
-        remove_oldest(records);
-    }
-}
-
-fn remove_oldest(records: &mut BTreeMap<String, PersistedEvent>) {
-    if let Some(report_id) = records
+    let mut order: Vec<(i64, String)> = records
         .iter()
-        .min_by_key(|(_, record)| record.last_seen.timestamp_millis())
-        .map(|(report_id, _)| report_id.clone())
-    {
-        records.remove(&report_id);
-    }
-}
+        .map(|(report_id, record)| (record.last_seen.timestamp_millis(), report_id.clone()))
+        .collect();
+    order.sort();
 
-fn serialized_events_len(records: &BTreeMap<String, PersistedEvent>) -> usize {
-    records
-        .values()
-        .map(|record| serde_json::to_vec(record).map_or(0, |line| line.len() + 1))
-        .sum()
+    if order.len() > config.max_events {
+        let excess = order.len() - config.max_events;
+        for (_, report_id) in order.drain(..excess) {
+            records.remove(&report_id);
+        }
+    }
+
+    let mut serialized: Vec<(String, Vec<u8>)> = Vec::with_capacity(order.len());
+    let mut total_bytes: usize = 0;
+    for (_, report_id) in order {
+        let Some(record) = records.get(&report_id) else {
+            continue;
+        };
+        match serde_json::to_vec(record) {
+            Ok(line) => {
+                total_bytes = total_bytes.saturating_add(line.len() + 1);
+                serialized.push((report_id, line));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize diagnostic event");
+                records.remove(&report_id);
+            }
+        }
+    }
+
+    let mut start = 0;
+    while start < serialized.len() && total_bytes > limit_bytes {
+        let (report_id, line) = &serialized[start];
+        total_bytes = total_bytes.saturating_sub(line.len() + 1);
+        records.remove(report_id);
+        start += 1;
+    }
+
+    let mut bytes = Vec::with_capacity(total_bytes);
+    for (_, line) in &serialized[start..] {
+        bytes.extend_from_slice(line);
+        bytes.push(b'\n');
+    }
+    bytes
 }
 
 fn prune_dismissed(dismissed: &mut HashMap<String, DismissedEntry>, now: DateTime<Utc>) {
@@ -661,18 +693,18 @@ async fn load_dismissed(dir: &Path) -> HashMap<String, DismissedEntry> {
     }
 }
 
-async fn write_events_file(dir: &Path, records: &BTreeMap<String, PersistedEvent>) -> Result<()> {
-    let mut bytes = Vec::new();
-    for record in records.values() {
-        match serde_json::to_vec(record) {
-            Ok(line) => {
-                bytes.extend_from_slice(&line);
-                bytes.push(b'\n');
-            }
-            Err(error) => tracing::warn!(%error, "failed to serialize diagnostic event"),
-        }
-    }
-    write_atomic(&dir.join(EVENTS_FILE), &bytes).await?;
+async fn persist_events(
+    dir: &Path,
+    records: &mut BTreeMap<String, PersistedEvent>,
+    now: DateTime<Utc>,
+    config: &DiagnosticsConfig,
+) -> Result<()> {
+    let bytes = prune_and_serialize_events(records, now, config);
+    write_events_bytes(dir, bytes).await
+}
+
+async fn write_events_bytes(dir: &Path, bytes: Vec<u8>) -> Result<()> {
+    write_atomic(dir.join(EVENTS_FILE), ".events-", bytes).await?;
     Ok(())
 }
 
@@ -685,27 +717,37 @@ async fn write_dismissed_file(
         entries: dismissed.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&file)?;
-    write_atomic(&dir.join(DISMISSED_FILE), &bytes).await?;
+    write_atomic(dir.join(DISMISSED_FILE), ".dismissed-", bytes).await?;
     Ok(())
 }
 
-async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    tokio::fs::write(&temporary, bytes).await?;
+async fn write_atomic(path: PathBuf, prefix: &'static str, bytes: Vec<u8>) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || write_atomic_sync(&path, prefix, &bytes))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn write_atomic_sync(path: &Path, prefix: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "atomic write target has no parent directory",
+        )
+    })?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    temp.write_all(bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).await?;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(windows)]
-    {
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    tokio::fs::rename(&temporary, path).await
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 async fn writer_loop(
@@ -720,8 +762,7 @@ async fn writer_loop(
             Command::Write(record) => {
                 let record = *record;
                 records.insert(record.event.report_id.clone(), record);
-                prune_persisted(&mut records, Utc::now(), &config);
-                if let Err(error) = write_events_file(&dir, &records).await {
+                if let Err(error) = persist_events(&dir, &mut records, Utc::now(), &config).await {
                     tracing::warn!(%error, "failed to persist diagnostic event");
                 }
             }
@@ -744,9 +785,8 @@ async fn writer_loop(
             }
             Command::Compact => {
                 let now = Utc::now();
-                prune_persisted(&mut records, now, &config);
                 prune_dismissed(&mut dismissed, now);
-                if let Err(error) = write_events_file(&dir, &records).await {
+                if let Err(error) = persist_events(&dir, &mut records, now, &config).await {
                     tracing::warn!(%error, "failed to compact diagnostic events");
                 }
                 if let Err(error) = write_dismissed_file(&dir, &dismissed).await {
@@ -907,15 +947,14 @@ mod tests {
             .await
             .unwrap();
         let start = at("2026-11-11T12:00:00Z");
-        hub.record_at(
-            DiagnosticEvent::new(DiagnosticCode::CursorState, "state locked"),
-            start,
-        );
+        let mut initial = DiagnosticEvent::new(DiagnosticCode::Sync, "state locked");
+        initial.severity = Severity::Warning;
+        hub.record_at(initial, start);
         let id = hub.reports_at(start).await[0].report_id.clone();
         hub.dismiss_at(&id, start).await.unwrap();
         assert!(hub.reports_at(start).await.is_empty());
 
-        let mut escalated = DiagnosticEvent::new(DiagnosticCode::CursorState, "state locked");
+        let mut escalated = DiagnosticEvent::new(DiagnosticCode::Sync, "state locked");
         escalated.severity = Severity::Error;
         hub.record_at(escalated, start + chrono::Duration::seconds(30));
         let reports = hub.reports_at(start + chrono::Duration::seconds(30)).await;
@@ -1109,7 +1148,87 @@ mod tests {
         let hub = DiagnosticsHub::new(test_config(&temp), test_store().await)
             .await
             .unwrap();
-        assert!(hub.dismiss("r-missing").await.is_err());
+        let error = hub.dismiss("r-missing").await.unwrap_err();
+        assert!(
+            matches!(error, Error::NotFound(_)),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn prune_and_serialize_enforces_expiry_count_and_byte_budget_in_one_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config(&temp);
+        config.max_events = 3;
+        let now = at("2026-11-11T12:00:00Z");
+
+        let make_record = |summary: &str, seen: DateTime<Utc>| {
+            let event = sync_event(summary);
+            let id = event.report_id.clone();
+            (
+                id,
+                PersistedEvent {
+                    event,
+                    occurrences: 1,
+                    first_seen: seen,
+                    last_seen: seen,
+                },
+            )
+        };
+
+        let mut records = BTreeMap::new();
+        for (summary, seen) in [
+            ("expired", now - chrono::Duration::days(10)),
+            ("oldest-cut-by-count", now - chrono::Duration::seconds(30)),
+            ("oldest-cut-by-bytes", now - chrono::Duration::seconds(20)),
+            ("kept-1", now - chrono::Duration::seconds(10)),
+            ("kept-2", now),
+        ] {
+            let (id, record) = make_record(summary, seen);
+            records.insert(id, record);
+        }
+
+        let kept_budget: usize = records
+            .values()
+            .filter(|record| matches!(record.event.summary.as_str(), "kept-1" | "kept-2"))
+            .map(|record| serde_json::to_vec(record).unwrap().len() + 1)
+            .sum();
+
+        let bytes = prune_and_serialize_events_with_limit(&mut records, now, &config, kept_budget);
+        assert!(bytes.len() <= kept_budget);
+        assert_eq!(records.len(), 2);
+
+        let summaries: Vec<String> = String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<PersistedEvent>(line)
+                    .unwrap()
+                    .event
+                    .summary
+            })
+            .collect();
+        assert_eq!(summaries, vec!["kept-1".to_string(), "kept-2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn atomic_writes_overwrite_cleanly_without_leaving_temp_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join(EVENTS_FILE);
+
+        write_atomic(target.clone(), ".events-", b"first\n".to_vec())
+            .await
+            .unwrap();
+        write_atomic(target.clone(), ".events-", b"second\n".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second\n");
+        let entries: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![EVENTS_FILE.to_string()]);
     }
 
     #[tokio::test]

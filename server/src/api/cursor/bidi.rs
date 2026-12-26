@@ -64,21 +64,6 @@ impl DecodedAppend {
         request.conversation_id.as_deref()
     }
 
-    pub fn is_background_task_completion(&self) -> bool {
-        let Some(agent::agent_client_message::Message::RunRequest(request)) =
-            self.message.message.as_ref()
-        else {
-            return false;
-        };
-        matches!(
-            request
-                .action
-                .as_ref()
-                .and_then(|action| action.action.as_ref()),
-            Some(agent::conversation_action::Action::BackgroundTaskCompletionAction(_))
-        )
-    }
-
     pub fn trace_metadata(&self) -> serde_json::Value {
         let Some(message) = self.message.message.as_ref() else {
             return serde_json::json!({

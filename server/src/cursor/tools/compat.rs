@@ -4,7 +4,9 @@ use crate::{
     model::{ToolCall, ToolResult},
 };
 
-use super::{codec, runtime::now_ms, tool_call_result::ToolCompletion};
+use super::{
+    codec, kind::is_retired_await_shell, runtime::now_ms, tool_call_result::ToolCompletion,
+};
 
 // Unknown/retired tools use a generic Cursor MCP card only as a wire/UI
 // representation; they are never dispatched to an MCP server.
@@ -89,17 +91,10 @@ pub(crate) fn failure_with_message(call: &ToolCall, error: String) -> ToolComple
 }
 
 fn failure_message(name: &str) -> String {
-    if normalized(name) == "awaitshell" {
+    if is_retired_await_shell(name) {
         return "Tool \"AwaitShell\" is no longer available in this Cursor BYOK version. The model emitted a tool name that is not part of the current advertised tool set. Treat the tool call as failed and continue using only tools advertised in the current prompt; for background shell work, use the current Shell/background completion flow.".into();
     }
     format!(
         "Tool \"{name}\" is not available in this Cursor BYOK version. The model emitted a tool name that is not part of the current advertised tool set. Treat the tool call as failed and continue using a tool advertised in the current prompt."
     )
-}
-
-fn normalized(name: &str) -> String {
-    name.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }

@@ -13,6 +13,7 @@ use crate::{
         transport::TransportHandle,
     },
     model::{ConversationId, RunId},
+    network::NetworkClients,
     provider::Provider,
     run::{CommandResult, RunHandle},
     search::WebCache,
@@ -38,6 +39,7 @@ pub(crate) struct ConversationDependencies {
     pub subagent_models: SubagentModelRegistry,
     /// Reads persisted goal edits/clears from Cursor's composer cache.
     pub composer_goals: Arc<dyn ComposerGoalReader>,
+    pub clients: NetworkClients,
 }
 
 struct RegistryInner {
@@ -63,6 +65,7 @@ impl ConversationRegistry {
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        let clients = NetworkClients::new(store.clone());
         Self::with_composer_goals(
             store,
             provider,
@@ -70,6 +73,7 @@ impl ConversationRegistry {
             web_cache,
             local_rules_dir,
             Arc::new(NoopComposerGoalReader),
+            clients,
         )
     }
 
@@ -80,6 +84,7 @@ impl ConversationRegistry {
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
         composer_goals: Arc<dyn ComposerGoalReader>,
+        clients: NetworkClients,
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
@@ -94,6 +99,7 @@ impl ConversationRegistry {
                     local_rules_dir,
                     subagent_models: SubagentModelRegistry::default(),
                     composer_goals,
+                    clients,
                 },
             }),
         }

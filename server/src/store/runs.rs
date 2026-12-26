@@ -183,18 +183,18 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
-            return Err(Error::RunNotFound(run_id.to_string()));
+            return Err(Error::NotFound(format!("run {run_id}")));
         };
-        let conversation_id: String = row.get("conversation_id");
-        let current_status: String = row.get("status");
+        let conversation_id: String = row.try_get("conversation_id")?;
+        let current_status: String = row.try_get("status")?;
         let (requested_category, requested_summary) = failure.unzip();
         let terminal_status = if current_status == "running" {
             status.as_str()
         } else {
             current_status.as_str()
         };
-        let stored_category: Option<String> = row.get("failure_category");
-        let stored_summary: Option<String> = row.get("failure_summary");
+        let stored_category: Option<String> = row.try_get("failure_category")?;
+        let stored_summary: Option<String> = row.try_get("failure_summary")?;
         let (category, summary) = if current_status == "running" {
             (requested_category, requested_summary)
         } else {
@@ -275,5 +275,94 @@ fn run_kind_columns(kind: &RunKind) -> (Option<&str>, Option<&str>, &'static str
                 crate::model::SubagentKind::Named(name) => name.clone(),
             }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_run_lookup_by_conversation_uses_index_without_temp_btree_or_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("plan.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let details: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT run_id, conversation_id, status, run_kind, subagent_kind,
+                    provider_call_index, failure_category, failure_summary,
+                    created_at_ms, updated_at_ms
+             FROM runs
+             WHERE conversation_id = ? AND status = 'failed'
+             ORDER BY updated_at_ms DESC LIMIT 1",
+        )
+        .bind("conversation")
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("detail").unwrap())
+        .collect();
+
+        let plan = details.join("\n");
+        assert!(
+            plan.contains("USING INDEX runs_conversation_status_updated"),
+            "expected runs_conversation_status_updated index scan, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "unexpected temporary B-tree sort in query plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN"),
+            "unexpected full table scan in query plan:\n{plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_failed_run_lookup_uses_status_updated_index_without_temp_btree_or_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("plan.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let details: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT run_id, conversation_id, status, run_kind, subagent_kind,
+                    provider_call_index, failure_category, failure_summary,
+                    created_at_ms, updated_at_ms
+             FROM runs
+             WHERE status = 'failed' AND updated_at_ms >= ?
+             ORDER BY updated_at_ms DESC LIMIT 1",
+        )
+        .bind(0_i64)
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("detail").unwrap())
+        .collect();
+
+        let plan = details.join("\n");
+        assert!(
+            plan.contains("USING INDEX runs_status_updated"),
+            "expected runs_status_updated index scan, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "unexpected temporary B-tree sort in query plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN"),
+            "unexpected full table scan in query plan:\n{plan}"
+        );
     }
 }

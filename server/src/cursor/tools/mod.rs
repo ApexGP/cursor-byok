@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 pub mod codec;
 pub(crate) mod compat;
 pub(crate) mod edit;
+pub(crate) mod kind;
 pub(crate) mod registry;
 pub mod runtime;
 mod schedule;
@@ -19,6 +20,7 @@ pub(crate) mod tool_call_result;
 
 use crate::{
     model::{CanonicalMessage, MessageContent, Role, ToolCall},
+    network::NetworkClients,
     search::{WebCache, WebFetch, WebSearch},
     store::Store,
     Error, Result,
@@ -75,14 +77,20 @@ impl ToolDispatcher {
         store: Store,
         web_cache: WebCache,
     ) -> Self {
+        let clients = NetworkClients::new(store.clone());
         Self {
             runtime,
             results,
-            search: WebSearch::managed(store.clone()),
+            search: WebSearch::new(clients),
             fetch: WebFetch::managed(store.clone(), web_cache),
             store: Some(store),
             edit_schedule: Arc::new(Mutex::new(EditSchedule::default())),
         }
+    }
+
+    pub fn with_clients(mut self, clients: NetworkClients) -> Self {
+        self.search = WebSearch::new(clients);
+        self
     }
 
     pub async fn start_batch(

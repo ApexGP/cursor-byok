@@ -2,9 +2,11 @@
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
-use crate::{model::ToolCall, Error, Result};
+use crate::{model::ToolCall, Result};
 
 use crate::cursor::protocol::proto::agent::v1 as pb;
+
+use super::kind::{required_str, required_str_any, BuiltinTool, CONTENT_KEYS, PATH_KEYS};
 
 #[derive(Clone, Debug)]
 pub(crate) struct EditWrite {
@@ -13,18 +15,19 @@ pub(crate) struct EditWrite {
 }
 
 pub(crate) fn path(call: &ToolCall) -> Result<String> {
-    if normalized(&call.name) == "editnotebook" {
-        string(call, "target_notebook")
+    if BuiltinTool::parse(&call.name) == Some(BuiltinTool::EditNotebook) {
+        required_str(call, "target_notebook")
     } else {
         // Claude 系模型常按 Claude Code 习惯输出 file_path/filePath,做别名兼容。
-        string_any(call, &["path", "file_path", "filePath"])
+        required_str_any(call, PATH_KEYS)
     }
 }
 
 pub(crate) fn execution_path(call: &ToolCall) -> Result<Option<String>> {
-    match normalized(&call.name).as_str() {
-        "write" | "strreplace" | "editnotebook" => path(call).map(Some),
-        _ => Ok(None),
+    if BuiltinTool::parse(&call.name).is_some_and(BuiltinTool::is_edit) {
+        path(call).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -32,6 +35,7 @@ pub(crate) fn after_read(
     call: &ToolCall,
     result: &pb::ReadResult,
 ) -> std::result::Result<EditWrite, String> {
+    let kind = BuiltinTool::parse(&call.name);
     let before = match result.result.as_ref() {
         Some(pb::read_result::Result::Success(success)) => {
             if success.truncated {
@@ -45,7 +49,7 @@ pub(crate) fn after_read(
                 None => return Err("Read result has no file content".into()),
             }
         }
-        Some(pb::read_result::Result::FileNotFound(_)) if normalized(&call.name) == "write" => {
+        Some(pb::read_result::Result::FileNotFound(_)) if kind == Some(BuiltinTool::Write) => {
             String::new()
         }
         Some(pb::read_result::Result::FileNotFound(_)) => {
@@ -61,15 +65,15 @@ pub(crate) fn after_read(
         }
         None => return Err("Read result is empty".into()),
     };
-    let after = match normalized(&call.name).as_str() {
-        "write" => {
+    let after = match kind {
+        Some(BuiltinTool::Write) => {
             // Claude Code 习惯的 content 作为 contents 的别名兼容。
             normalize_newlines(
-                &string_any(call, &["contents", "content"]).map_err(|error| error.to_string())?,
+                &required_str_any(call, CONTENT_KEYS).map_err(|error| error.to_string())?,
             )
         }
-        "strreplace" => replace_string(call, &before)?,
-        "editnotebook" => edit_notebook(call, &before)?,
+        Some(BuiltinTool::StrReplace) => replace_string(call, &before)?,
+        Some(BuiltinTool::EditNotebook) => edit_notebook(call, &before)?,
         _ => return Err(format!("{} is not an edit tool", call.name)),
     };
     Ok(EditWrite { before, after })
@@ -115,8 +119,10 @@ pub(crate) fn normalize_newlines(value: &str) -> String {
 }
 
 fn replace_string(call: &ToolCall, before: &str) -> std::result::Result<String, String> {
-    let old = normalize_newlines(&string(call, "old_string").map_err(|error| error.to_string())?);
-    let new = normalize_newlines(&string(call, "new_string").map_err(|error| error.to_string())?);
+    let old =
+        normalize_newlines(&required_str(call, "old_string").map_err(|error| error.to_string())?);
+    let new =
+        normalize_newlines(&required_str(call, "new_string").map_err(|error| error.to_string())?);
     if old.is_empty() {
         return Err("old_string must not be empty".into());
     }
@@ -149,7 +155,8 @@ fn edit_notebook(call: &ToolCall, before: &str) -> std::result::Result<String, S
         .and_then(Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
         .ok_or_else(|| "EditNotebook is missing cell_idx".to_string())?;
-    let new = normalize_newlines(&string(call, "new_string").map_err(|error| error.to_string())?);
+    let new =
+        normalize_newlines(&required_str(call, "new_string").map_err(|error| error.to_string())?);
     if call
         .arguments
         .get("is_new_cell")
@@ -159,7 +166,7 @@ fn edit_notebook(call: &ToolCall, before: &str) -> std::result::Result<String, S
         if index > cells.len() {
             return Err(format!("cell_idx {index} is past the end of the notebook"));
         }
-        let language = string(call, "cell_language").map_err(|error| error.to_string())?;
+        let language = required_str(call, "cell_language").map_err(|error| error.to_string())?;
         let cell_type = if language == "markdown" || language == "raw" {
             language.as_str()
         } else {
@@ -184,8 +191,9 @@ fn edit_notebook(call: &ToolCall, before: &str) -> std::result::Result<String, S
             .map(notebook_source)
             .transpose()?
             .unwrap_or_default();
-        let old =
-            normalize_newlines(&string(call, "old_string").map_err(|error| error.to_string())?);
+        let old = normalize_newlines(
+            &required_str(call, "old_string").map_err(|error| error.to_string())?,
+        );
         if old.is_empty() {
             return Err("old_string must not be empty".into());
         }
@@ -230,30 +238,6 @@ fn source_lines(value: &str) -> Vec<Value> {
             .map(|line| Value::String(line.to_string()))
             .collect()
     }
-}
-
-fn string(call: &ToolCall, field: &str) -> Result<String> {
-    string_any(call, &[field])
-}
-
-fn string_any(call: &ToolCall, fields: &[&str]) -> Result<String> {
-    for field in fields {
-        if let Some(value) = call.arguments.get(field).and_then(Value::as_str) {
-            return Ok(value.to_owned());
-        }
-    }
-    Err(Error::Protocol(format!(
-        "{} is missing {}",
-        call.name, fields[0]
-    )))
-}
-
-fn normalized(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]

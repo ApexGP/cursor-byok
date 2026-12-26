@@ -2,12 +2,21 @@
 
 use std::collections::HashSet;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     model::{
-        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, PreparedRun,
-        ProjectedContent, ProjectedMessage, Role,
+        estimate_context_tokens, estimate_projected_messages_tokens, project_messages,
+        CanonicalMessage, CheckpointId, ContentPart, MessageContent, ModelInvocation, ModelRequest,
+        Origin, PreparedRun, ProjectedContent, ProjectedMessage, PromptSpec, Role, Usage,
     },
-    store::ContextUsageAnchor,
+    provider::Provider,
+    store::{ContextUsageAnchor, Store},
+};
+
+use super::{
+    commit, consume_model_cycle, messages, CommitCause, MessageBatch, ModelCycleResult, RunCommand,
+    RunEvent, RunFailure, RunOutcome, RunPort,
 };
 
 const FALLBACK_CHARS: usize = 12_000;
@@ -22,15 +31,15 @@ const FALLBACK_CHARS: usize = 12_000;
 /// there was room. A proportional reserve absorbs that drift and scales with
 /// the model: a 200K window keeps 20K free and a 1M window keeps 100K.
 const CONTEXT_RESERVE_DIVISOR: u64 = 10;
-pub(super) const OUTPUT_TOKENS: u64 = 4_096;
+const OUTPUT_TOKENS: u64 = 4_096;
 pub(super) const INSTRUCTIONS: &str = "Summarize the conversation for the next model turn. Preserve goals, constraints, decisions, files, commands, errors, results, and unfinished work. Do not call tools. Return only the concise durable summary.";
 
 /// Usable prompt budget: the window minus the proportional reserve.
-pub(super) fn context_budget(context_window: u64) -> u64 {
+fn context_budget(context_window: u64) -> u64 {
     context_window.saturating_sub(context_window / CONTEXT_RESERVE_DIVISOR)
 }
 
-pub(super) fn input_budget(prepared: &PreparedRun) -> Option<u64> {
+fn input_budget(prepared: &PreparedRun) -> Option<u64> {
     prepared.model.context_window_tokens.map(context_budget)
 }
 
@@ -66,7 +75,7 @@ pub(super) fn is_context_overflow(message: &str) -> bool {
 ///
 /// Trimming keeps the most recent turns and only ever cuts at a user-message
 /// boundary, so an assistant tool call is never separated from its results.
-pub(super) fn compaction_history(
+fn compaction_history(
     history: Vec<ProjectedMessage>,
     context_window: Option<u64>,
 ) -> Vec<ProjectedMessage> {
@@ -119,7 +128,7 @@ fn is_turn_boundary(message: &ProjectedMessage) -> bool {
     message.role == Role::User && matches!(message.content, ProjectedContent::Parts(_))
 }
 
-pub(super) fn estimated_tokens(
+fn estimated_tokens(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
     anchor: Option<ContextUsageAnchor>,
@@ -147,7 +156,7 @@ pub(super) fn compaction_estimate(
 }
 
 #[cfg(test)]
-pub(super) fn should_compact(
+fn should_compact(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
     anchor: Option<ContextUsageAnchor>,
@@ -155,7 +164,7 @@ pub(super) fn should_compact(
     compaction_estimate(prepared, projected_messages, anchor).is_some()
 }
 
-pub(super) fn validate_compacted(
+fn validate_compacted(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
 ) -> std::result::Result<u64, String> {
@@ -171,7 +180,7 @@ pub(super) fn validate_compacted(
     ))
 }
 
-pub(super) fn partition(
+fn partition(
     messages: &[CanonicalMessage],
     current_ids: &HashSet<&str>,
 ) -> (Vec<CanonicalMessage>, Option<CanonicalMessage>) {
@@ -194,7 +203,7 @@ pub(super) fn partition(
     (compactable, retained)
 }
 
-pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
+fn fallback_summary(messages: &[CanonicalMessage]) -> String {
     let serialized = serde_json::to_string(messages).unwrap_or_default();
     let start = serialized
         .char_indices()
@@ -207,13 +216,273 @@ pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
     )
 }
 
+pub(super) fn context_usage_snapshot(tokens: u64) -> Usage {
+    Usage {
+        input_tokens: Some(tokens),
+        context_input_tokens: Some(tokens),
+        output_tokens: Some(0),
+        total_tokens: Some(tokens),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        reasoning_tokens: Some(0),
+    }
+}
+
+fn summary_message(event_id: String, summary: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        message_id: format!("runtime:{event_id}"),
+        role: Role::User,
+        origin: Origin::Runtime,
+        content: MessageContent::Parts {
+            parts: vec![ContentPart::Text {
+                text: format!("<conversation_summary>\n{summary}\n</conversation_summary>"),
+            }],
+        },
+        runtime_event_id: Some(event_id),
+    }
+}
+
+pub(super) async fn finish_explicit_compaction(
+    store: &Store,
+    prepared: &PreparedRun,
+    mut checkpoint: CheckpointId,
+    cycle: ModelCycleResult,
+    pending_insertions: Vec<MessageBatch>,
+    client: &mut RunPort,
+    cancellation: &CancellationToken,
+) -> std::result::Result<CheckpointId, RunOutcome> {
+    if !cycle.calls.is_empty() {
+        return Err(RunOutcome::Failed(RunFailure::Protocol(
+            "compaction model returned tool calls".into(),
+        )));
+    }
+    let summary = cycle.text.trim().to_string();
+    if summary.is_empty() {
+        return Err(RunOutcome::Failed(RunFailure::Protocol(
+            "compaction model returned an empty summary".into(),
+        )));
+    }
+    let summary_entry = summary_message(format!("summary:{}", prepared.run_id), &summary);
+    checkpoint = store
+        .replace_checkpoint(
+            &prepared.conversation_id,
+            &prepared.run_id,
+            checkpoint,
+            &[summary_entry],
+        )
+        .await
+        .map_err(|error| RunOutcome::Failed(error.into()))?;
+    if !pending_insertions.is_empty() {
+        checkpoint = messages::append_batches(
+            store,
+            prepared,
+            client,
+            cancellation,
+            checkpoint,
+            pending_insertions,
+        )
+        .await?
+        .0;
+    }
+    client.phase.begin_finalizing();
+    let closing_insertions = messages::drain_accepted(client)?;
+    if !closing_insertions.is_empty() {
+        checkpoint = messages::append_batches(
+            store,
+            prepared,
+            client,
+            cancellation,
+            checkpoint,
+            closing_insertions,
+        )
+        .await?
+        .0;
+    }
+    commit::commit_with_barrier(
+        client,
+        cancellation,
+        checkpoint,
+        CommitCause::Compaction { summary },
+    )
+    .await?;
+    Ok(checkpoint)
+}
+
+pub(super) async fn execute_auto_compaction(
+    store: &Store,
+    provider: &dyn Provider,
+    prepared: &PreparedRun,
+    checkpoint: CheckpointId,
+    checkpoint_messages: &[CanonicalMessage],
+    client: &mut RunPort,
+    cancellation: &CancellationToken,
+) -> std::result::Result<(CheckpointId, Option<Usage>), RunOutcome> {
+    let current_ids = prepared
+        .initial_messages
+        .iter()
+        .map(|message| message.message_id.as_str())
+        .collect::<HashSet<_>>();
+    let (compactable, retained_request_context) = partition(checkpoint_messages, &current_ids);
+    if compactable.is_empty() {
+        let projected = project_messages(checkpoint_messages)
+            .map_err(|error| RunOutcome::Failed(error.into()))?;
+        let message = validate_compacted(prepared, &projected)
+            .err()
+            .unwrap_or_else(|| {
+                "context overflow after compaction: no conversation history can be compacted".into()
+            });
+        return Err(RunOutcome::Failed(RunFailure::Protocol(message)));
+    }
+
+    commit::emit(client, RunEvent::AutoCompactionStarted).await?;
+    let provider_call_index = store
+        .begin_provider_call(&prepared.run_id)
+        .await
+        .map_err(|error| RunOutcome::Failed(error.into()))?;
+    let history = project_messages(&compactable)
+        .map(|history| compaction_history(history, prepared.model.context_window_tokens))
+        .map_err(|error| RunOutcome::Failed(error.into()))?;
+    let mut model = prepared.model.clone();
+    model.max_output_tokens = Some(OUTPUT_TOKENS);
+    model.reasoning.enabled = false;
+    model.reasoning.effort = None;
+    let invocation = ModelInvocation {
+        call_id: format!("{}:{provider_call_index}", prepared.run_id),
+        run_id: prepared.run_id.to_string(),
+        conversation_id: prepared.conversation_id.to_string(),
+        provider_call_index,
+        request: ModelRequest {
+            prompt: PromptSpec {
+                instructions: INSTRUCTIONS.into(),
+                tools: Vec::new(),
+            },
+            model,
+            history,
+        },
+    };
+    let cycle_cancellation = cancellation.child_token();
+    let mut pending_insertions = Vec::new();
+    let mut break_messages = None;
+    let cycle = {
+        let cycle = consume_model_cycle(
+            provider.stream(invocation, cycle_cancellation.clone()),
+            None,
+            &cycle_cancellation,
+        );
+        tokio::pin!(cycle);
+        loop {
+            tokio::select! {
+                biased;
+                command = client.commands.recv() => match command {
+                    Some(RunCommand::InsertMessages(insertion)) => {
+                        pending_insertions.push(insertion);
+                    }
+                    Some(RunCommand::BreakMessages(batch)) => {
+                        cycle_cancellation.cancel();
+                        break_messages = Some(batch);
+                        break cycle.await;
+                    }
+                    Some(RunCommand::Cancel) => {
+                        cycle_cancellation.cancel();
+                        let _ = cycle.await;
+                        return Err(RunOutcome::Cancelled);
+                    }
+                    Some(RunCommand::ToolResult(_)) => {
+                        cycle_cancellation.cancel();
+                        let _ = cycle.await;
+                        return Err(RunOutcome::Failed(RunFailure::Protocol(
+                            "received a tool result while automatic compaction was running".into(),
+                        )));
+                    }
+                    None => {
+                        cycle_cancellation.cancel();
+                        let _ = cycle.await;
+                        return Err(commit::client_failure());
+                    }
+                },
+                result = &mut cycle => break result,
+            }
+        }
+    };
+    if cancellation.is_cancelled() {
+        return Err(RunOutcome::Cancelled);
+    }
+    let (summary, compaction_usage) = match (break_messages.is_some(), cycle) {
+        (true, Ok(cycle)) => (fallback_summary(&compactable), cycle.usage),
+        (true, Err(failure)) => (fallback_summary(&compactable), failure.usage),
+        (false, Ok(cycle)) if cycle.calls.is_empty() && !cycle.text.trim().is_empty() => {
+            (cycle.text.trim().to_string(), cycle.usage)
+        }
+        (false, Ok(cycle)) => {
+            tracing::warn!("automatic compaction returned no usable summary; using fallback");
+            (fallback_summary(&compactable), cycle.usage)
+        }
+        (false, Err(failure)) => {
+            tracing::warn!(
+                error = ?failure.failure,
+                "automatic compaction model failed; using fallback"
+            );
+            (fallback_summary(&compactable), failure.usage)
+        }
+    };
+    let summary_entry = summary_message(
+        format!("summary:auto:{}:{provider_call_index}", prepared.run_id),
+        &summary,
+    );
+    let mut replacement = retained_request_context.into_iter().collect::<Vec<_>>();
+    replacement.push(summary_entry);
+    replacement.extend(prepared.initial_messages.iter().cloned());
+    let projected_replacement =
+        project_messages(&replacement).map_err(|error| RunOutcome::Failed(error.into()))?;
+    validate_compacted(prepared, &projected_replacement)
+        .map_err(|message| RunOutcome::Failed(RunFailure::Protocol(message)))?;
+    let mut checkpoint = store
+        .replace_checkpoint(
+            &prepared.conversation_id,
+            &prepared.run_id,
+            checkpoint,
+            &replacement,
+        )
+        .await
+        .map_err(|error| RunOutcome::Failed(error.into()))?;
+    commit::commit_with_barrier(
+        client,
+        cancellation,
+        checkpoint,
+        CommitCause::Compaction { summary },
+    )
+    .await?;
+    commit::emit(client, RunEvent::AutoCompactionCompleted).await?;
+    commit::emit(client, RunEvent::UsageSnapshot(context_usage_snapshot(0))).await?;
+    checkpoint = messages::append_batches(
+        store,
+        prepared,
+        client,
+        cancellation,
+        checkpoint,
+        pending_insertions,
+    )
+    .await?
+    .0;
+    if let Some(batch) = break_messages {
+        checkpoint = messages::append_batches(
+            store,
+            prepared,
+            client,
+            cancellation,
+            checkpoint,
+            vec![batch],
+        )
+        .await?
+        .0;
+    }
+    Ok((checkpoint, compaction_usage))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        project_messages, CheckpointId, ContentPart, ConversationId, ModelSpec, Origin, PromptSpec,
-        Role, RunAction, RunId, RunKind,
-    };
+    use crate::model::{ConversationId, ModelSpec, RunAction, RunId, RunKind};
 
     fn prepared(context_window_tokens: u64) -> PreparedRun {
         let mut model = ModelSpec::new("model");

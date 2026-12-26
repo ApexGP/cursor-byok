@@ -10,10 +10,10 @@ use url::Url;
 pub struct HtmlEngine {
     pub(crate) id: &'static str,
     url: String,
-    result: String,
-    title: String,
-    link: String,
-    snippet: String,
+    result: Selector,
+    title: Selector,
+    link: Selector,
+    snippet: Selector,
 }
 
 #[derive(Clone, Debug)]
@@ -63,19 +63,31 @@ impl HtmlEngine {
     pub fn new(
         id: &'static str,
         url: String,
-        result: impl Into<String>,
-        title: impl Into<String>,
-        link: impl Into<String>,
-        snippet: impl Into<String>,
+        result: impl AsRef<str>,
+        title: impl AsRef<str>,
+        link: impl AsRef<str>,
+        snippet: impl AsRef<str>,
     ) -> Self {
-        Self {
+        Self::try_new(id, url, result, title, link, snippet)
+            .unwrap_or_else(|error| panic!("invalid selector for HTML search engine {id}: {error}"))
+    }
+
+    pub fn try_new(
+        id: &'static str,
+        url: String,
+        result: impl AsRef<str>,
+        title: impl AsRef<str>,
+        link: impl AsRef<str>,
+        snippet: impl AsRef<str>,
+    ) -> Result<Self, String> {
+        Ok(Self {
             id,
             url,
-            result: result.into(),
-            title: title.into(),
-            link: link.into(),
-            snippet: snippet.into(),
-        }
+            result: selector(result.as_ref())?,
+            title: selector(title.as_ref())?,
+            link: selector(link.as_ref())?,
+            snippet: selector(snippet.as_ref())?,
+        })
     }
 
     pub(crate) async fn search(
@@ -103,38 +115,31 @@ impl HtmlEngine {
             .text()
             .await
             .map_err(|error| format!("response failed: {error}"))?;
-        self.parse(&body, &response_url)
+        Ok(self.parse(&body, &response_url))
     }
 
-    fn parse(&self, body: &str, response_url: &Url) -> Result<Vec<SearchHit>, String> {
-        let result = selector(&self.result)?;
-        let title = selector(&self.title)?;
-        let link = selector(&self.link)?;
-        let snippet = selector(&self.snippet)?;
+    pub(crate) fn parse(&self, body: &str, response_url: &Url) -> Vec<SearchHit> {
         let document = Html::parse_document(body);
-        Ok(document
-            .select(&result)
-            .filter_map(|item| self.parse_item(item, &title, &link, &snippet, response_url))
+        document
+            .select(&self.result)
+            .filter_map(|item| self.parse_item(item, response_url))
             .take(10)
-            .collect())
+            .collect()
     }
 
-    fn parse_item(
-        &self,
-        item: ElementRef<'_>,
-        title: &Selector,
-        link: &Selector,
-        snippet: &Selector,
-        response_url: &Url,
-    ) -> Option<SearchHit> {
-        let title = text(item.select(title).next()?);
+    fn parse_item(&self, item: ElementRef<'_>, response_url: &Url) -> Option<SearchHit> {
+        let title = text(item.select(&self.title).next()?);
         let href = item
-            .select(link)
+            .select(&self.link)
             .next()
             .and_then(|element| element.value().attr("href"))
             .or_else(|| item.value().attr("href"))?;
         let url = result_url(response_url, href)?;
-        let chunk = item.select(snippet).next().map(text).unwrap_or_default();
+        let chunk = item
+            .select(&self.snippet)
+            .next()
+            .map(text)
+            .unwrap_or_default();
         (!title.is_empty()).then_some(SearchHit::new(title, url, chunk, vec![self.id]))
     }
 }
@@ -336,4 +341,57 @@ fn redirected_target(url: &Url) -> Option<Url> {
     url.query_pairs()
         .find(|(name, _)| name == key)
         .and_then(|(_, value)| Url::parse(&value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn html_engine_precompiles_selectors_and_parses_hits() {
+        assert_send_sync::<HtmlEngine>();
+        assert_send_sync::<SearchEngine>();
+
+        let engine = HtmlEngine::new(
+            "sample",
+            "https://example.com/search?q={query}".into(),
+            "div.item",
+            "h2",
+            "h2 a",
+            "p.desc",
+        );
+        let html = r#"
+            <div class="item">
+                <h2><a href="/docs/rust?utm_source=test">Rust Docs</a></h2>
+                <p class="desc">Fast   and   safe.</p>
+            </div>
+        "#;
+        let base = Url::parse("https://example.com/search?q=rust").unwrap();
+        let hits = engine.parse(html, &base);
+        assert_eq!(
+            hits,
+            vec![SearchHit::new(
+                "Rust Docs",
+                "https://example.com/docs/rust",
+                "Fast and safe.",
+                vec!["sample"],
+            )]
+        );
+    }
+
+    #[test]
+    fn html_engine_try_new_rejects_invalid_selector() {
+        let error = HtmlEngine::try_new(
+            "broken",
+            "https://example.com/search?q={query}".into(),
+            "div[",
+            "h2",
+            "a",
+            "p",
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid selector: div["));
+    }
 }

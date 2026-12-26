@@ -1,6 +1,9 @@
 //! Exposes the local control API.
 mod calls;
+mod calls_view;
+mod connectivity;
 mod diagnostics;
+mod discovery;
 mod harness;
 mod models;
 mod overview;
@@ -20,10 +23,10 @@ use tower_http::{
 };
 use url::{Host, Url};
 
-pub use service::{
-    CallDetail, CallSummary, ControlService, DiscoveredModels, LegacyModelImportPreview,
-    LegacyModelImportResult, ModelConnectivityResult, ModelDiscoveryInput, ObservabilitySettings,
-};
+pub use calls_view::{CallDetail, CallSummary};
+pub use connectivity::ModelConnectivityResult;
+pub use discovery::{DiscoveredModels, ModelDiscoveryInput};
+pub use service::{ControlService, ObservabilitySettings};
 
 pub fn web_router(service: ControlService, assets: impl AsRef<std::path::Path>) -> Router {
     Router::new()
@@ -139,10 +142,6 @@ pub fn api_router(service: ControlService) -> Router {
             get(models::list).post(models::create),
         )
         .route("/__byok-api__/api/models/discover", post(models::discover))
-        .route(
-            "/__byok-api__/api/models/import-v0049",
-            get(models::preview_v0049).post(models::import_v0049),
-        )
         .route("/__byok-api__/api/models/order", put(models::reorder))
         .route(
             "/__byok-api__/api/models/default",

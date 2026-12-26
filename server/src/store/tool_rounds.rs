@@ -128,14 +128,16 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::Store(format!("unknown tool round: {round_id}")))?;
-        if round.get::<&str, _>(1) != "pending" {
+        let round_status: &str = round.try_get("status")?;
+        if round_status != "pending" {
             return Err(Error::Store(format!(
                 "tool round is already settled: {round_id}"
             )));
         }
-        let assistant: ToolRoundAssistant = serde_json::from_str(round.get(0))?;
-        let version: i64 = round.get(2);
-        let completion_seq: i64 = round.get(3);
+        let assistant_json: &str = round.try_get("assistant_json")?;
+        let assistant: ToolRoundAssistant = serde_json::from_str(assistant_json)?;
+        let version: i64 = round.try_get("version")?;
+        let completion_seq: i64 = round.try_get("next_completion_seq")?;
         let call = sqlx::query(
             "SELECT call_index, name, arguments_json, status
              FROM tool_round_calls WHERE round_id = ? AND call_id = ?",
@@ -156,7 +158,8 @@ impl Store {
                 result.call_id
             )));
         };
-        if call.get::<&str, _>(3) != "pending" {
+        let call_status: &str = call.try_get("status")?;
+        if call_status != "pending" {
             return Err(Error::Protocol(format!(
                 "duplicate tool result call_id: {}",
                 result.call_id
@@ -167,9 +170,9 @@ impl Store {
             .bind(run_id.as_str())
             .fetch_one(&mut *tx)
             .await?;
-        let call_index = call.get::<i64, _>(0) as usize;
-        let name: String = call.get(1);
-        let arguments_text: String = call.get(2);
+        let call_index = call.try_get::<i64, _>("call_index")? as usize;
+        let name: String = call.try_get("name")?;
+        let arguments_text: String = call.try_get("arguments_json")?;
         let arguments = serde_json::from_str(&arguments_text)?;
         let first = completion_seq == 0;
         let assistant_message = CanonicalMessage {
@@ -279,35 +282,38 @@ impl Store {
         let mut calls = Vec::with_capacity(rows.len());
         let mut completed = Vec::new();
         for row in rows {
-            let arguments_text: String = row.get(4);
-            let call_id: String = row.get(1);
-            if row.get::<&str, _>(6) == "completed" {
+            let arguments_text: String = row.try_get("arguments_json")?;
+            let call_id: String = row.try_get("call_id")?;
+            let call_status: &str = row.try_get("status")?;
+            if call_status == "completed" {
                 completed.push(call_id.clone());
             }
             calls.push(ToolCall {
-                index: row.get::<i64, _>(0) as usize,
+                index: row.try_get::<i64, _>("call_index")? as usize,
                 call_id,
-                model_call_id: row.get(2),
-                name: row.get(3),
+                model_call_id: row.try_get("model_call_id")?,
+                name: row.try_get("name")?,
                 arguments: serde_json::from_str(&arguments_text)?,
                 arguments_text,
-                argument_error: row.get(5),
+                argument_error: row.try_get("argument_error")?,
             });
         }
+        let assistant_json: &str = round.try_get("assistant_json")?;
+        let round_status: &str = round.try_get("status")?;
         Ok(Some(ToolRoundSnapshot {
             round_id: round_id.clone(),
-            run_id: RunId(round.get(0)),
-            base_checkpoint_id: CheckpointId(round.get(1)),
-            assistant: serde_json::from_str(round.get(2))?,
+            run_id: RunId(round.try_get("run_id")?),
+            base_checkpoint_id: CheckpointId(round.try_get("base_checkpoint_id")?),
+            assistant: serde_json::from_str(assistant_json)?,
             calls,
             completed_call_ids: completed,
-            status: if round.get::<&str, _>(3) == "settled" {
+            status: if round_status == "settled" {
                 ToolRoundStatus::Settled
             } else {
                 ToolRoundStatus::Pending
             },
-            version: round.get::<i64, _>(4) as u64,
-            created_at_ms: round.get::<i64, _>(5) as u64,
+            version: round.try_get::<i64, _>("version")? as u64,
+            created_at_ms: round.try_get::<i64, _>("created_at_ms")? as u64,
         }))
     }
 }

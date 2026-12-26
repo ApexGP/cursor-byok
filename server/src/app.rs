@@ -83,12 +83,13 @@ impl App {
             WebCache::managed()?,
             Some(crate::config::managed_data_dir()?.join("rules")),
             Arc::new(LocalComposerGoalReader),
+            clients.clone(),
         );
-        let control = control::ControlService::new(store.clone(), provider, clients.clone())?;
-        if let Some(hub) = diagnostics {
+        if let Some(hub) = &diagnostics {
             DiagnosticsHub::install_global(hub.clone());
-            control.set_diagnostics(hub);
         }
+        let control =
+            control::ControlService::new(store.clone(), provider, clients.clone(), diagnostics)?;
         // Desktop startup syncs the catalog from `CursorHarness::restore()`
         // after the listener is bound, so it always uses the actual service
         // port. Skipping the pre-bind sync avoids writing a stale URL twice.

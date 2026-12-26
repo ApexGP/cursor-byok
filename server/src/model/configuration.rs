@@ -479,8 +479,6 @@ pub struct ModelSpec {
     pub max_output_tokens: Option<u64>,
     pub context_window_tokens: Option<u64>,
     #[serde(default)]
-    pub supports_image_generation: bool,
-    #[serde(default)]
     pub extra_params: serde_json::Value,
 }
 
@@ -493,7 +491,6 @@ impl ModelSpec {
             latency: ModelLatency::Standard,
             max_output_tokens: None,
             context_window_tokens: None,
-            supports_image_generation: false,
             extra_params: serde_json::json!({}),
         }
     }

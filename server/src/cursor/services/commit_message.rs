@@ -46,7 +46,7 @@ pub async fn generate_commit_message(
     let generated = generate(provider, invocation, client_timeout).await?;
     let commit_message = clean_generated_commit_message(&generated);
     if commit_message.is_empty() {
-        return Err(Error::Provider("generated commit message is empty".into()));
+        return Err(Error::provider("generated commit message is empty"));
     }
     Ok(ai::WriteGitCommitMessageResponse { commit_message })
 }
@@ -55,7 +55,7 @@ async fn ensure_configured_model(store: &Store, model_id: &str) -> Result<()> {
     if store.model(model_id).await?.is_some() {
         return Ok(());
     }
-    Err(Error::Provider(format!(
+    Err(Error::provider(format!(
         "commit model {model_id} is not configured; select a configured model in the commit settings"
     )))
 }
@@ -126,8 +126,8 @@ pub async fn generate(
                     ModelEvent::TextDelta(delta) => accumulated.push_str(&delta),
                     ModelEvent::ToolCallStart { .. } => {
                         cancellation.cancel();
-                        return Err(Error::Provider(
-                            "commit message generation must not invoke tools".into(),
+                        return Err(Error::provider(
+                            "commit message generation must not invoke tools",
                         ));
                     }
                     ModelEvent::Done(_) => {
@@ -139,8 +139,8 @@ pub async fn generate(
             }
         }
         if !finished && !deadline_hit {
-            return Err(Error::Provider(
-                "provider stream ended without Done during commit message generation".into(),
+            return Err(Error::provider(
+                "provider stream ended without Done during commit message generation",
             ));
         }
         Ok(())
@@ -150,15 +150,13 @@ pub async fn generate(
         Ok(result) => {
             result?;
             if accumulated.trim().is_empty() {
-                return Err(Error::Provider("generated commit message is empty".into()));
+                return Err(Error::provider("generated commit message is empty"));
             }
             Ok(accumulated)
         }
         Err(_) => {
             cancellation.cancel();
-            Err(Error::Provider(
-                "commit message generation timed out".into(),
-            ))
+            Err(Error::provider("commit message generation timed out"))
         }
     }
 }
@@ -412,7 +410,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::Provider(_)), "{error}");
+        assert!(matches!(error, Error::Provider { .. }), "{error}");
         let token = captured
             .lock()
             .unwrap()

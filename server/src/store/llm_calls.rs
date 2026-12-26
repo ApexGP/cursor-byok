@@ -13,6 +13,18 @@ pub(crate) const LLM_CALL_STATUS_COMPLETED: &str = "completed";
 pub(crate) const LLM_CALL_STATUS_ERROR: &str = "error";
 pub(crate) const LLM_CALL_STATUS_CANCELLED: &str = "cancelled";
 
+const LLM_CALL_COLUMNS: &str = "\
+    call_id, run_id, conversation_id, provider_call_index, model_hash, \
+    provider_type, provider_url, request_type, request_url, model_id, display_name, \
+    reasoning_effort, fast, status, finish_reason, \
+    created_at_ms, request_started_at_ms, response_headers_at_ms, \
+    first_event_at_ms, first_text_at_ms, first_valid_response_at_ms, finished_at_ms, \
+    queue_ms, ttfb_ms, ttft_ms, ttfr_ms, duration_ms, \
+    input_tokens, output_tokens, total_tokens, \
+    cache_read_tokens, cache_write_tokens, reasoning_tokens, usage_json, \
+    message_count, tool_count, request_bytes, response_bytes, stream_event_count, \
+    http_status, error_kind, error_message, detailed";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextUsageAnchor {
     pub(crate) context_input_tokens: u64,
@@ -48,27 +60,6 @@ impl BufferedLlmChunk {
 }
 
 impl Store {
-    pub async fn detailed_logging(&self) -> Result<bool> {
-        let value: String = sqlx::query_scalar(
-            "SELECT value_json FROM service_settings WHERE setting_key = 'llm_detailed_logging'",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(serde_json::from_str(&value)?)
-    }
-
-    pub async fn set_detailed_logging(&self, enabled: bool) -> Result<()> {
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES ('llm_detailed_logging', ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(serde_json::to_string(&enabled)?)
-        .bind(now_ms())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn start_llm_call(&self, call: &NewLlmCall) -> Result<()> {
         let _write = self.writes.lock().await;
         let now = now_ms();
@@ -309,7 +300,9 @@ impl Store {
     }
 
     pub async fn llm_calls(&self, limit: i64) -> Result<Vec<LlmCallSummary>> {
-        let rows = sqlx::query("SELECT * FROM llm_calls ORDER BY created_at_ms DESC LIMIT ?")
+        let query =
+            format!("SELECT {LLM_CALL_COLUMNS} FROM llm_calls ORDER BY created_at_ms DESC LIMIT ?");
+        let rows = sqlx::query(&query)
             .bind(limit.clamp(1, 500))
             .fetch_all(&self.pool)
             .await?;
@@ -317,7 +310,8 @@ impl Store {
     }
 
     pub async fn llm_call(&self, call_id: &str) -> Result<Option<LlmCallSummary>> {
-        sqlx::query("SELECT * FROM llm_calls WHERE call_id = ?")
+        let query = format!("SELECT {LLM_CALL_COLUMNS} FROM llm_calls WHERE call_id = ?");
+        sqlx::query(&query)
             .bind(call_id)
             .fetch_optional(&self.pool)
             .await?
@@ -456,7 +450,7 @@ mod tests {
             .await
             .unwrap();
         let overview = store
-            .overview(None, None, Some(&format!("[\"{model_hash}\"]")), None)
+            .overview(None, None, Some(&[model_hash.to_owned()]), None)
             .await
             .unwrap();
         assert_eq!(overview.metrics.llm_calls, 1);
@@ -547,7 +541,7 @@ mod tests {
         .await
         .unwrap()
         .into_iter()
-        .map(|row| row.get::<String, _>("detail"))
+        .map(|row| row.try_get::<String, _>("detail").unwrap())
         .collect();
 
         let plan = details.join("\n");

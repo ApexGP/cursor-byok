@@ -58,7 +58,7 @@ impl From<SendError> for EventError {
 
 pub async fn consume_model_cycle(
     mut stream: ProviderStream,
-    client: &mpsc::Sender<RunEvent>,
+    client: Option<&mpsc::Sender<RunEvent>>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<ModelCycleResult, Box<ModelCycleFailure>> {
     let mut model_call_id = None;
@@ -345,7 +345,7 @@ pub async fn consume_model_cycle(
 
     let Some(finish_reason) = finish else {
         return Err(failure(
-            RunFailure::Provider("provider stream reached EOF before Done".into()),
+            RunFailure::provider("provider stream reached EOF before Done"),
             text,
             reasoning,
             usage,
@@ -357,7 +357,7 @@ pub async fn consume_model_cycle(
         .collect::<Vec<_>>();
     if finish_reason == FinishReason::Length {
         return Err(terminal_failure(
-            RunFailure::Provider("model stopped before completing the response".into()),
+            RunFailure::provider("model stopped before completing the response"),
             text,
             reasoning,
             usage,
@@ -392,9 +392,12 @@ pub async fn consume_model_cycle(
 }
 
 async fn send(
-    client: &mpsc::Sender<RunEvent>,
+    client: Option<&mpsc::Sender<RunEvent>>,
     event: RunEvent,
 ) -> std::result::Result<(), SendError> {
+    let Some(client) = client else {
+        return Ok(());
+    };
     client
         .send(event)
         .await
@@ -402,16 +405,19 @@ async fn send(
 }
 
 async fn interrupt_cycle(
-    client: &mpsc::Sender<RunEvent>,
+    client: Option<&mpsc::Sender<RunEvent>>,
     text_open: bool,
     thinking_started: Option<Instant>,
 ) {
+    let Some(client) = client else {
+        return;
+    };
     if text_open {
-        let _ = send(client, RunEvent::TextEnd).await;
+        let _ = send(Some(client), RunEvent::TextEnd).await;
     }
     if let Some(started) = thinking_started {
         let _ = send(
-            client,
+            Some(client),
             RunEvent::ThinkingEnd {
                 duration: started.elapsed(),
             },
@@ -428,8 +434,11 @@ fn failure(
 ) -> Box<ModelCycleFailure> {
     let retryable = match &failure {
         RunFailure::Protocol(_) => true,
-        RunFailure::Provider(message) if is_rejected_request(message) => false,
-        RunFailure::Provider(_) => true,
+        RunFailure::Provider {
+            message,
+            http_status,
+        } if is_rejected_request(*http_status, message) => false,
+        RunFailure::Provider { .. } => true,
         RunFailure::Store(_) | RunFailure::Client(_) => false,
     };
     Box::new(ModelCycleFailure {
@@ -443,10 +452,13 @@ fn failure(
 
 /// A rejected request (wrong key, unknown model, malformed or oversized body)
 /// fails identically every time, so retrying it only delays the error the user
-/// needs to see. Provider failures are formatted as `<label> <status>: <body>`,
-/// so only the head before the body is inspected. 408 and 425 are timing
-/// failures and stay retryable.
-fn is_rejected_request(message: &str) -> bool {
+/// needs to see. Prefer the structured HTTP status when present, falling back
+/// to parsing the `<label> <status>: <body>` head. 408, 425, and 429 stay
+/// retryable.
+fn is_rejected_request(http_status: Option<u16>, message: &str) -> bool {
+    if let Some(status) = http_status {
+        return (400..500).contains(&status) && !matches!(status, 408 | 425 | 429);
+    }
     let head = message.split_once(": ").map_or(message, |(head, _)| head);
     head.split_whitespace().any(|token| {
         token.len() == 3
@@ -497,7 +509,7 @@ mod tests {
         let stream = Box::pin(tokio_stream::iter(events));
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
 
-        let result = consume_model_cycle(stream, &event_tx, &CancellationToken::new())
+        let result = consume_model_cycle(stream, Some(&event_tx), &CancellationToken::new())
             .await
             .unwrap();
 
@@ -516,7 +528,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let cycle_cancellation = cancellation.clone();
         let cycle = tokio::spawn(async move {
-            consume_model_cycle(stream, &event_tx, &cycle_cancellation).await
+            consume_model_cycle(stream, Some(&event_tx), &cycle_cancellation).await
         });
         let usage = Usage {
             input_tokens: Some(100),
@@ -557,19 +569,26 @@ mod tests {
     #[test]
     fn other_provider_errors_are_retryable() {
         let result = failure(
-            RunFailure::Provider("Anthropic 502 Bad Gateway".into()),
+            RunFailure::provider_with_status(502, "Anthropic 502 Bad Gateway"),
             String::new(),
             String::new(),
             None,
         );
         assert!(result.retryable);
         let timeout = failure(
-            RunFailure::Provider("Anthropic 408 Request Timeout".into()),
+            RunFailure::provider_with_status(408, "Anthropic 408 Request Timeout"),
             String::new(),
             String::new(),
             None,
         );
         assert!(timeout.retryable);
+        let rate_limit = failure(
+            RunFailure::provider_with_status(429, "rate limited"),
+            String::new(),
+            String::new(),
+            None,
+        );
+        assert!(rate_limit.retryable);
     }
 
     #[test]
@@ -577,11 +596,10 @@ mod tests {
         // Verbatim from a wedged conversation: eight retries of the same
         // over-limit prompt only delayed the error by forty seconds.
         let too_long = failure(
-            RunFailure::Provider(
+            RunFailure::provider(
                 "Anthropic 400 Bad Request: {\"type\":\"error\",\"error\":{\"type\":\
                  \"invalid_request_error\",\"message\":\"prompt is too long: 1002148 \
-                 tokens > 1000000 maximum\"}}"
-                    .into(),
+                 tokens > 1000000 maximum\"}}",
             ),
             String::new(),
             String::new(),
@@ -589,20 +607,34 @@ mod tests {
         );
         assert!(!too_long.retryable);
         let unauthorized = failure(
-            RunFailure::Provider("OpenAI Chat 401 Unauthorized: invalid api key".into()),
+            RunFailure::provider("OpenAI Chat 401 Unauthorized: invalid api key"),
             String::new(),
             String::new(),
             None,
         );
         assert!(!unauthorized.retryable);
+        let structured_rejected = failure(
+            RunFailure::provider_with_status(403, "upstream denied"),
+            String::new(),
+            String::new(),
+            None,
+        );
+        assert!(!structured_rejected.retryable);
         // A status-looking number inside the body is not a status code.
         let body_number = failure(
-            RunFailure::Provider("Anthropic 502 Bad Gateway: upstream returned 400".into()),
+            RunFailure::provider("Anthropic 502 Bad Gateway: upstream returned 400"),
             String::new(),
             String::new(),
             None,
         );
         assert!(body_number.retryable);
+        let structured_502_with_400_text = failure(
+            RunFailure::provider_with_status(502, "400 in message text"),
+            String::new(),
+            String::new(),
+            None,
+        );
+        assert!(structured_502_with_400_text.retryable);
     }
 
     #[tokio::test]
@@ -637,7 +669,7 @@ mod tests {
             let (event_tx, event_rx) = tokio::sync::mpsc::channel(1);
             drop(event_rx);
 
-            let error = consume_model_cycle(stream, &event_tx, &CancellationToken::new())
+            let error = consume_model_cycle(stream, Some(&event_tx), &CancellationToken::new())
                 .await
                 .unwrap_err();
 
@@ -651,5 +683,97 @@ mod tests {
                 "client disconnect must never be marked retryable"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn silent_cycle_consumes_stream_and_cancels_without_client_channel() {
+        let usage = Usage {
+            input_tokens: Some(40),
+            context_input_tokens: Some(40),
+            output_tokens: Some(12),
+            total_tokens: Some(52),
+            ..Default::default()
+        };
+        let events = vec![
+            Ok(ModelEvent::Start {
+                model_call_id: "silent-call".into(),
+            }),
+            Ok(ModelEvent::ThinkingStart),
+            Ok(ModelEvent::ThinkingDelta("plan".into())),
+            Ok(ModelEvent::ThinkingEnd),
+            Ok(ModelEvent::TextStart),
+            Ok(ModelEvent::TextDelta("compact summary".into())),
+            Ok(ModelEvent::TextEnd),
+            Ok(ModelEvent::Usage(usage)),
+            Ok(ModelEvent::Done(FinishReason::Stop)),
+        ];
+        let result = consume_model_cycle(
+            Box::pin(tokio_stream::iter(events)),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.model_call_id, "silent-call");
+        assert_eq!(result.reasoning, "plan");
+        assert_eq!(result.text, "compact summary");
+        assert_eq!(result.usage, Some(usage));
+        assert_eq!(result.finish_reason, FinishReason::Stop);
+
+        let (provider_tx, provider_rx) = tokio::sync::mpsc::channel(1);
+        let cancellation = CancellationToken::new();
+        let cycle_cancellation = cancellation.clone();
+        let cycle = tokio::spawn(async move {
+            consume_model_cycle(
+                Box::pin(ReceiverStream::new(provider_rx)),
+                None,
+                &cycle_cancellation,
+            )
+            .await
+        });
+        provider_tx
+            .send(Ok(ModelEvent::Start {
+                model_call_id: "silent-cancel".into(),
+            }))
+            .await
+            .unwrap();
+        provider_tx.send(Ok(ModelEvent::TextStart)).await.unwrap();
+        provider_tx
+            .send(Ok(ModelEvent::TextDelta("partial".into())))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        cancellation.cancel();
+        let error = cycle.await.unwrap().unwrap_err();
+        assert!(matches!(error.failure, RunFailure::Client(_)));
+        assert!(!error.retryable);
+    }
+
+    #[tokio::test]
+    async fn structured_provider_error_status_controls_retryability() {
+        let rejected = consume_model_cycle(
+            Box::pin(tokio_stream::iter(vec![Err(
+                crate::Error::provider_with_status(400, "invalid request"),
+            )])),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.failure.provider_http_status(), Some(400));
+        assert!(!rejected.retryable);
+
+        let rate_limited = consume_model_cycle(
+            Box::pin(tokio_stream::iter(vec![Err(
+                crate::Error::provider_with_status(429, "rate limited"),
+            )])),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rate_limited.failure.provider_http_status(), Some(429));
+        assert!(rate_limited.retryable);
     }
 }

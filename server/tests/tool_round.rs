@@ -95,7 +95,7 @@ async fn malformed_provider_tool_json_is_kept_as_a_tool_validation_error() {
         Ok(ModelEvent::Done(FinishReason::ToolUse)),
     ]));
     let (events, _receiver) = tokio::sync::mpsc::channel(16);
-    let result = consume_model_cycle(stream, &events, &CancellationToken::new())
+    let result = consume_model_cycle(stream, Some(&events), &CancellationToken::new())
         .await
         .expect("malformed tool JSON must not fail the model cycle");
 
@@ -152,15 +152,13 @@ async fn dynamic_mcp_uses_one_definition_for_stream_ui_exec_and_result() {
         ..Default::default()
     };
     let definitions = BTreeMap::from([(definition.name.clone(), definition.clone())]);
-    let event = cursor_server::provider::ModelEvent::ToolCallStart {
-        index: 0,
-        call_id: "browser-call".into(),
-        name: definition.name.clone(),
-    };
-    let partial =
-        cursor_server::cursor::protocol::events::response_event(&event, "model:0", &definitions)
-            .unwrap()
-            .unwrap();
+    let placeholder = codec::dynamic_mcp_placeholder(&definition, "browser-call");
+    let partial = cursor_server::cursor::protocol::events::partial_tool_call(
+        "browser-call".into(),
+        placeholder,
+        String::new(),
+        "model:0".into(),
+    );
     let Some(pb::agent_server_message::Message::InteractionUpdate(update)) = partial.message else {
         panic!("expected interaction update")
     };

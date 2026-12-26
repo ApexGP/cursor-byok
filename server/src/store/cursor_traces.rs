@@ -8,6 +8,11 @@ use crate::{
 
 use super::{now_ms, BlobId, Store};
 
+const CURSOR_TRACE_COLUMNS: &str = "\
+    request_id, conversation_id, route, model_id, status, \
+    request_bytes, response_bytes, response_event_count, http_status, \
+    received_at_ms, first_response_at_ms, finished_at_ms, error_message";
+
 #[derive(Clone, Debug)]
 pub(crate) struct BufferedCursorTraceChunk {
     pub(crate) source: String,
@@ -273,7 +278,9 @@ impl Store {
     }
 
     pub async fn cursor_trace(&self, request_id: &str) -> Result<Option<CursorRunTraceSummary>> {
-        sqlx::query("SELECT * FROM cursor_run_traces WHERE request_id = ?")
+        let query =
+            format!("SELECT {CURSOR_TRACE_COLUMNS} FROM cursor_run_traces WHERE request_id = ?");
+        sqlx::query(&query)
             .bind(request_id)
             .fetch_optional(&self.pool)
             .await?
@@ -282,14 +289,15 @@ impl Store {
     }
 
     pub async fn official_cursor_traces(&self, limit: i64) -> Result<Vec<CursorRunTraceSummary>> {
-        let rows = sqlx::query(
-            "SELECT * FROM cursor_run_traces
+        let query = format!(
+            "SELECT {CURSOR_TRACE_COLUMNS} FROM cursor_run_traces
              WHERE route = 'cursor_official'
-             ORDER BY received_at_ms DESC LIMIT ?",
-        )
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
+             ORDER BY received_at_ms DESC LIMIT ?"
+        );
+        let rows = sqlx::query(&query)
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter().map(trace_from_row).collect()
     }
 
@@ -342,4 +350,49 @@ fn trace_from_row(row: sqlx::sqlite::SqliteRow) -> Result<CursorRunTraceSummary>
 
 fn as_i64(value: usize) -> i64 {
     value.min(i64::MAX as usize) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn official_cursor_traces_uses_route_received_index_without_temp_btree_or_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("plan.db").display()
+        ))
+        .await
+        .unwrap();
+
+        let query = format!(
+            "EXPLAIN QUERY PLAN
+             SELECT {CURSOR_TRACE_COLUMNS} FROM cursor_run_traces
+             WHERE route = 'cursor_official'
+             ORDER BY received_at_ms DESC LIMIT ?"
+        );
+        let details: Vec<String> = sqlx::query(&query)
+            .bind(50_i64)
+            .fetch_all(store.pool())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String, _>("detail").unwrap())
+            .collect();
+
+        let plan = details.join("\n");
+        assert!(
+            plan.contains("USING INDEX cursor_run_traces_route_received"),
+            "expected cursor_run_traces_route_received index scan, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "unexpected temporary B-tree sort in query plan:\n{plan}"
+        );
+        assert!(
+            !plan.contains("SCAN"),
+            "unexpected full table scan in query plan:\n{plan}"
+        );
+    }
 }

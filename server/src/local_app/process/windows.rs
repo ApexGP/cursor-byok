@@ -56,7 +56,7 @@ pub(super) async fn cursor_running_platform() -> Result<bool> {
         .output()
         .await?;
     if !processes.status.success() {
-        return Err(Error::Config(
+        return Err(Error::Process(
             "failed to inspect the Cursor.exe process".into(),
         ));
     }
@@ -97,7 +97,7 @@ pub(super) async fn terminate_platform_cursor() -> Result<()> {
             sleep(Duration::from_millis(200)).await;
         }
     }
-    Err(Error::Config(match last_failure {
+    Err(Error::Process(match last_failure {
         Some(detail) => format!(
             "failed to terminate the Cursor.exe process ({detail}); close Cursor manually or run Cursor BYOK with the same privilege level"
         ),
@@ -123,7 +123,7 @@ pub(super) async fn launch_platform_cursor(
             .envs(envs)
             .args(args)
             .spawn()
-            .map_err(|error| Error::Config(format!("failed to launch Cursor: {error}")))?;
+            .map_err(|error| Error::Process(format!("failed to launch Cursor: {error}")))?;
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
@@ -140,7 +140,7 @@ pub(super) async fn launch_platform_cursor(
     if status.success() {
         Ok(())
     } else {
-        Err(Error::Config(format!(
+        Err(Error::Process(format!(
             "failed to launch Cursor with the local backend ({status})"
         )))
     }

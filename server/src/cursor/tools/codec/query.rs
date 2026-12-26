@@ -1,37 +1,22 @@
 //! Encodes Tool calls as Cursor InteractionQuery messages.
 use serde_json::Value;
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
+use crate::{
+    cursor::{
+        protocol::proto::agent::v1 as pb,
+        tools::kind::{
+            is_mcp_auth, normalize_tool_key, optional_str, required_str, required_str_any,
+            smart_mode_approval, BuiltinTool, SEARCH_TERM_KEYS,
+        },
+    },
+    model::ToolCall,
+    Error, Result,
+};
 
 pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
     use pb::interaction_query::Query;
-    let string = |name: &str| {
-        call.arguments
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| Error::Protocol(format!("{} is missing {name}", call.name)))
-    };
-    // Claude 系模型常按 Claude Code 习惯输出别名参数(如 query),逐个回退兼容。
-    let string_aliased = |names: &[&str]| -> Result<String> {
-        for name in names {
-            if let Some(value) = call.arguments.get(name).and_then(Value::as_str) {
-                return Ok(value.to_string());
-            }
-        }
-        Err(Error::Protocol(format!(
-            "{} is missing {}",
-            call.name, names[0]
-        )))
-    };
-    let optional_string = |name: &str| {
-        call.arguments
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    let query = match normalized(&call.name).as_str() {
-        "askquestion" => {
+    let query = match BuiltinTool::parse(&call.name) {
+        Some(BuiltinTool::AskQuestion) => {
             let questions = call
                 .arguments
                 .get("questions")
@@ -82,7 +67,7 @@ pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
                 .collect::<Result<Vec<_>>>()?;
             Query::AskQuestionInteractionQuery(pb::AskQuestionInteractionQuery {
                 args: Some(pb::AskQuestionArgs {
-                    title: optional_string("title").unwrap_or_default(),
+                    title: optional_str(call, "title").unwrap_or_default(),
                     questions,
                     run_async: false,
                     async_original_tool_call_id: String::new(),
@@ -90,15 +75,16 @@ pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
                 tool_call_id: call.call_id.clone(),
             })
         }
-        "websearch" => Query::WebSearchRequestQuery(pb::WebSearchRequestQuery {
+        Some(BuiltinTool::WebSearch) => Query::WebSearchRequestQuery(pb::WebSearchRequestQuery {
             args: Some(pb::WebSearchArgs {
-                search_term: string_aliased(&["search_term", "query"])?,
+                // Claude 系模型常按 Claude Code 习惯输出别名参数(如 query),逐个回退兼容。
+                search_term: required_str_any(call, SEARCH_TERM_KEYS)?,
                 tool_call_id: call.call_id.clone(),
             }),
         }),
-        "webfetch" => Query::WebFetchRequestQuery(pb::WebFetchRequestQuery {
+        Some(BuiltinTool::WebFetch) => Query::WebFetchRequestQuery(pb::WebFetchRequestQuery {
             args: Some(pb::WebFetchArgs {
-                url: string("url")?,
+                url: required_str(call, "url")?,
                 tool_call_id: call.call_id.clone(),
             }),
             skip_approval: false,
@@ -108,14 +94,16 @@ pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
                 "smartModeBlockReason",
             )?,
         }),
-        "switchmode" => Query::SwitchModeRequestQuery(pb::SwitchModeRequestQuery {
-            args: Some(pb::SwitchModeArgs {
-                target_mode_id: string("target_mode_id")?,
-                explanation: optional_string("explanation"),
-                tool_call_id: call.call_id.clone(),
-            }),
-        }),
-        "createplan" => {
+        Some(BuiltinTool::SwitchMode) => {
+            Query::SwitchModeRequestQuery(pb::SwitchModeRequestQuery {
+                args: Some(pb::SwitchModeArgs {
+                    target_mode_id: required_str(call, "target_mode_id")?,
+                    explanation: optional_str(call, "explanation"),
+                    tool_call_id: call.call_id.clone(),
+                }),
+            })
+        }
+        Some(BuiltinTool::CreatePlan) => {
             let todos = call
                 .arguments
                 .get("todos")
@@ -141,46 +129,47 @@ pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
                 .collect();
             Query::CreatePlanRequestQuery(pb::CreatePlanRequestQuery {
                 args: Some(pb::CreatePlanArgs {
-                    plan: string("plan")?,
+                    plan: required_str(call, "plan")?,
                     todos,
-                    overview: string("overview")?,
-                    name: optional_string("name").unwrap_or_default(),
+                    overview: required_str(call, "overview")?,
+                    name: optional_str(call, "name").unwrap_or_default(),
                     is_project: false,
                     phases: Vec::new(),
                 }),
                 tool_call_id: call.call_id.clone(),
             })
         }
-        "generateimage" => Query::GenerateImageRequestQuery(pb::GenerateImageRequestQuery {
-            args: Some(pb::GenerateImageArgs {
-                description: string("description")?,
-                file_path: optional_string("filename"),
-                reference_image_paths: call
-                    .arguments
-                    .get("reference_image_paths")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
-                aspect_ratio: optional_string("aspect_ratio"),
-            }),
-            tool_call_id: call.call_id.clone(),
-        }),
-        "callmcptool"
-            if optional_string("toolName").is_some_and(|tool| normalized(&tool) == "mcpauth") =>
-        {
+        Some(BuiltinTool::GenerateImage) => {
+            Query::GenerateImageRequestQuery(pb::GenerateImageRequestQuery {
+                args: Some(pb::GenerateImageArgs {
+                    description: required_str(call, "description")?,
+                    file_path: optional_str(call, "filename"),
+                    reference_image_paths: call
+                        .arguments
+                        .get("reference_image_paths")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                    aspect_ratio: optional_str(call, "aspect_ratio"),
+                }),
+                tool_call_id: call.call_id.clone(),
+            })
+        }
+        Some(BuiltinTool::CallMcpTool) if is_mcp_auth(call) => {
             Query::McpAuthRequestQuery(pb::McpAuthRequestQuery {
                 args: Some(pb::McpAuthArgs {
-                    server_identifier: string("server")?,
+                    server_identifier: required_str(call, "server")?,
                     tool_call_id: call.call_id.clone(),
                 }),
             })
         }
-        other => {
+        _ => {
             return Err(Error::Protocol(format!(
-                "tool {other} is not an InteractionQuery"
+                "tool {} is not an InteractionQuery",
+                normalize_tool_key(&call.name)
             )))
         }
     };
@@ -193,38 +182,6 @@ pub fn tool_query(id: u32, call: &ToolCall) -> Result<pb::AgentServerMessage> {
             },
         )),
     })
-}
-
-fn smart_mode_approval(
-    call: &ToolCall,
-    request_field: &str,
-    reason_field: &str,
-) -> Result<Option<pb::SmartModeApproval>> {
-    if !call
-        .arguments
-        .get(request_field)
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
-    let reason = call
-        .arguments
-        .get(reason_field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Protocol(format!("{} requires {reason_field}", call.name)))?;
-    Ok(Some(pb::SmartModeApproval {
-        request_id: call.call_id.clone(),
-        reason: reason.to_string(),
-    }))
-}
-
-fn normalized(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]

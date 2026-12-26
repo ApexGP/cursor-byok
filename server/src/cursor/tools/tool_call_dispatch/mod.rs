@@ -17,6 +17,7 @@ use crate::{
 
 use super::{
     compat,
+    kind::{is_mcp_auth, BuiltinTool},
     runtime::{CursorToolRuntime, ExecContext, PendingInteraction},
     tool_call_result::{ToolCompletion, ToolResultSender},
 };
@@ -55,21 +56,40 @@ pub(super) async fn start(
     let normalized_call = normalize_block_until_ms(call)?;
     let call = normalized_call.as_ref().unwrap_or(call);
 
-    match normalized(&call.name).as_str() {
-        "shell" | "bash" | "read" | "delete" | "grep" | "glob" | "readlints" | "task"
-        | "callmcptool" | "fetchmcpresource" | "getmcptools" => {
-            exec::start(runtime, call, context).await
+    match BuiltinTool::parse(&call.name) {
+        Some(
+            BuiltinTool::Shell
+            | BuiltinTool::Read
+            | BuiltinTool::Delete
+            | BuiltinTool::Grep
+            | BuiltinTool::Glob
+            | BuiltinTool::ReadLints
+            | BuiltinTool::Task
+            | BuiltinTool::CallMcpTool
+            | BuiltinTool::FetchMcpResource
+            | BuiltinTool::GetMcpTools,
+        ) => exec::start(runtime, call, context).await,
+        Some(BuiltinTool::Write | BuiltinTool::StrReplace | BuiltinTool::EditNotebook) => {
+            edit::start(runtime, call, context).await
         }
-        "write" | "strreplace" | "editnotebook" => edit::start(runtime, call, context).await,
-        "askquestion" | "websearch" | "webfetch" | "switchmode" | "createplan"
-        | "generateimage" => interaction::start(runtime, call).await,
-        "todowrite" | "updatecurrentstep" | "creategoal" | "updategoal" => {
-            local::start(call, message_index, context)
-        }
-        "semblesearch" | "semblefindrelated" => {
+        Some(
+            BuiltinTool::AskQuestion
+            | BuiltinTool::WebSearch
+            | BuiltinTool::WebFetch
+            | BuiltinTool::SwitchMode
+            | BuiltinTool::CreatePlan
+            | BuiltinTool::GenerateImage,
+        ) => interaction::start(runtime, call).await,
+        Some(
+            BuiltinTool::TodoWrite
+            | BuiltinTool::UpdateCurrentStep
+            | BuiltinTool::CreateGoal
+            | BuiltinTool::UpdateGoal,
+        ) => local::start(call, message_index, context),
+        Some(BuiltinTool::SembleSearch | BuiltinTool::SembleFindRelated) => {
             search::start(results, call, context, store.cloned())
         }
-        _ => Ok(unavailable_tool(call)),
+        None => Ok(unavailable_tool(call)),
     }
 }
 
@@ -81,7 +101,7 @@ fn unavailable_tool(call: &ToolCall) -> ToolStart {
 }
 
 fn normalize_block_until_ms(call: &ToolCall) -> Result<Option<ToolCall>> {
-    if !is_shell_tool(&call.name) {
+    if !BuiltinTool::parse(&call.name).is_some_and(BuiltinTool::is_shell) {
         return Ok(None);
     }
     let Some(value) = call.arguments.get("block_until_ms") else {
@@ -129,15 +149,6 @@ fn normalize_block_until_ms(call: &ToolCall) -> Result<Option<ToolCall>> {
     Ok(Some(normalized_call))
 }
 
-fn is_mcp_auth(call: &ToolCall) -> bool {
-    normalized(&call.name) == "callmcptool"
-        && call
-            .arguments
-            .get("toolName")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|tool| normalized(tool) == "mcpauth")
-}
-
 pub(super) async fn resume_interaction(
     results: &ToolResultSender,
     search: &WebSearch,
@@ -146,15 +157,4 @@ pub(super) async fn resume_interaction(
     response: &pb::InteractionResponse,
 ) -> Result<InteractionContinuation> {
     interaction::resume(results, search, fetch, pending, response).await
-}
-
-fn is_shell_tool(name: &str) -> bool {
-    matches!(normalized(name).as_str(), "shell" | "bash")
-}
-
-pub(super) fn normalized(name: &str) -> String {
-    name.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }

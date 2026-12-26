@@ -5,7 +5,7 @@ use crate::{
             json_stream::{JsonStringFields, StringFieldEvent},
             proto::agent::v1 as pb,
         },
-        tools::codec as interaction,
+        tools::{codec as interaction, kind::BuiltinTool},
     },
     model::ToolCall,
     Result,
@@ -54,14 +54,20 @@ impl ToolCallStream {
     pub fn new(name: &str, dynamic_mcp: Option<&pb::McpToolDefinition>) -> Self {
         let presentation = match dynamic_mcp {
             Some(definition) => Presentation::DynamicMcp(definition.clone()),
-            None => match normalized(name).as_str() {
-                "write" => Presentation::Edit(EditProjection::new("path", "contents")),
-                "strreplace" => Presentation::Edit(EditProjection::new("path", "new_string")),
-                "editnotebook" => {
+            None => match BuiltinTool::parse(name) {
+                Some(BuiltinTool::Write) => {
+                    Presentation::Edit(EditProjection::new("path", "contents"))
+                }
+                Some(BuiltinTool::StrReplace) => {
+                    Presentation::Edit(EditProjection::new("path", "new_string"))
+                }
+                Some(BuiltinTool::EditNotebook) => {
                     Presentation::Edit(EditProjection::new("target_notebook", "new_string"))
                 }
-                "createplan" => Presentation::CreatePlan(CreatePlanProjection::default()),
-                "task" => Presentation::Task(TaskProjection::default()),
+                Some(BuiltinTool::CreatePlan) => {
+                    Presentation::CreatePlan(CreatePlanProjection::default())
+                }
+                Some(BuiltinTool::Task) => Presentation::Task(TaskProjection::default()),
                 _ => Presentation::Plain,
             },
         };
@@ -226,14 +232,6 @@ impl NewlineStream {
         }
         output
     }
-}
-
-fn normalized(value: &str) -> String {
-    value
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]

@@ -133,9 +133,7 @@ fn remove_legacy_kerberos_setting(settings: &mut BTreeMap<String, Value>) {
     let managed = settings
         .get(LEGACY_KERBEROS_SPN_KEY)
         .and_then(Value::as_str)
-        .and_then(|value| url::Url::parse(value).ok())
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"));
+        .is_some_and(crate::network::is_loopback_url_str);
     if managed {
         settings.remove(LEGACY_KERBEROS_SPN_KEY);
     }
@@ -155,9 +153,7 @@ pub(crate) async fn clear_stale_managed_settings_at(path: &Path) -> Result<()> {
     let loopback = settings
         .get(HTTP_PROXY_KEY)
         .and_then(Value::as_str)
-        .and_then(|value| value.parse::<url::Url>().ok())
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"));
+        .is_some_and(crate::network::is_loopback_url_str);
     if managed_signature && loopback {
         for key in MANAGED_SETTINGS_KEYS {
             settings.remove(key);
@@ -178,12 +174,16 @@ mod tests {
 
     #[test]
     fn removes_only_managed_loopback_kerberos_values() {
-        let mut settings = BTreeMap::from([(
-            LEGACY_KERBEROS_SPN_KEY.to_owned(),
-            json!("http://127.0.0.1:58085"),
-        )]);
-        remove_legacy_kerberos_setting(&mut settings);
-        assert!(settings.is_empty());
+        for loopback_url in [
+            "http://127.0.0.1:58085",
+            "http://localhost.:58085",
+            "http://[::1]:58085",
+        ] {
+            let mut settings =
+                BTreeMap::from([(LEGACY_KERBEROS_SPN_KEY.to_owned(), json!(loopback_url))]);
+            remove_legacy_kerberos_setting(&mut settings);
+            assert!(settings.is_empty(), "{loopback_url}");
+        }
 
         let mut settings = BTreeMap::from([(
             LEGACY_KERBEROS_SPN_KEY.to_owned(),
@@ -241,14 +241,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
 
-        for policy in [ProxySupportPolicy::On, ProxySupportPolicy::Override] {
-            write_proxy_settings_at(&path, "http://127.0.0.1:58085", policy)
-                .await
-                .unwrap();
-            clear_stale_managed_settings_at(&path).await.unwrap();
-            let saved = read_at(&path).await.unwrap();
-            for key in MANAGED_SETTINGS_KEYS {
-                assert!(!saved.contains_key(key), "policy={policy:?} key={key}");
+        for proxy_url in [
+            "http://127.0.0.1:58085",
+            "http://localhost.:58085",
+            "http://[::1]:58085",
+        ] {
+            for policy in [ProxySupportPolicy::On, ProxySupportPolicy::Override] {
+                write_proxy_settings_at(&path, proxy_url, policy)
+                    .await
+                    .unwrap();
+                clear_stale_managed_settings_at(&path).await.unwrap();
+                let saved = read_at(&path).await.unwrap();
+                for key in MANAGED_SETTINGS_KEYS {
+                    assert!(
+                        !saved.contains_key(key),
+                        "proxy_url={proxy_url} policy={policy:?} key={key}"
+                    );
+                }
             }
         }
     }

@@ -3,6 +3,7 @@
 
 use crate::{
     cursor::tools::{
+        kind::normalize_tool_key,
         runtime::{now_ms, ExecContext},
         tool_call_result::{self as result, ToolResultSender},
     },
@@ -20,7 +21,7 @@ pub(super) fn start(
     context: &ExecContext,
     store: Option<Store>,
 ) -> Result<ToolStart> {
-    let tool_name = super::normalized(&call.name);
+    let tool_name = normalize_tool_key(&call.name);
     let arguments = call.arguments.clone();
     let allowed_roots = context.workspace_paths().to_vec();
     let call = call.clone();
