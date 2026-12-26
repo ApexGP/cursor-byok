@@ -1,6 +1,7 @@
 //! Captures startup diagnostics before the database and desktop runtime initialize.
 use std::{error::Error, path::PathBuf};
 
+use cursor_server::config::{managed_logs_dir, LOG_FILE_PREFIX, LOG_FILE_SUFFIX};
 use rfd::{MessageButtons, MessageDialog, MessageLevel};
 use tracing_appender::{
     non_blocking::WorkerGuard,
@@ -8,9 +9,6 @@ use tracing_appender::{
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-const LOG_DIRECTORY_NAME: &str = "logs";
-const LOG_FILE_PREFIX: &str = "cursor-byok";
-const LOG_FILE_SUFFIX: &str = "log";
 const RETAINED_LOG_FILES: usize = 15;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -22,7 +20,7 @@ pub(crate) struct StartupDiagnostics {
 
 impl StartupDiagnostics {
     pub(crate) fn initialize() -> Result<Self, BoxError> {
-        let log_directory = cursor_server::config::managed_data_dir()?.join(LOG_DIRECTORY_NAME);
+        let log_directory = managed_logs_dir()?;
         std::fs::create_dir_all(&log_directory)?;
 
         let file_appender = RollingFileAppender::builder()

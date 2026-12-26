@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { errorMessage } from "../utils/error";
 import {
   createDiagnosticsIssue,
   dismissDiagnosticsReport,
@@ -49,10 +50,6 @@ function update(patch: Partial<DiagnosticsSnapshot>) {
   listeners.forEach((listener) => listener());
 }
 
-function errorText(cause: unknown) {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
 async function refresh() {
   if (refreshInFlight || document.visibilityState === "hidden") return;
   refreshInFlight = true;
@@ -60,7 +57,7 @@ async function refresh() {
     const reports = await listDiagnosticsReports();
     update({ reports, error: null });
   } catch (cause) {
-    update({ error: errorText(cause) });
+    update({ error: errorMessage(cause) });
   } finally {
     refreshInFlight = false;
   }
@@ -92,7 +89,7 @@ async function createIssue(reportId: string): Promise<DiagnosticsIssuePreview> {
     });
     return preview;
   } catch (cause) {
-    update({ error: errorText(cause) });
+    update({ error: errorMessage(cause) });
     throw cause;
   } finally {
     update({ busy: false, uploadingReportId: null });
@@ -105,7 +102,7 @@ async function dismiss(reportId: string) {
     await dismissDiagnosticsReport(reportId);
     update({ reports: snapshot.reports.filter((report) => report.reportId !== reportId) });
   } catch (cause) {
-    update({ error: errorText(cause) });
+    update({ error: errorMessage(cause) });
     throw cause;
   } finally {
     update({ busy: false });

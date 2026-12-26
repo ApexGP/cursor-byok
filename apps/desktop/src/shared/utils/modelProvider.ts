@@ -1,10 +1,7 @@
 import type { Model } from "../api";
 
-export function modelProviderName(model: Pick<Model, "group_name" | "base_url">): string {
-  const configuredName = model.group_name?.trim();
-  if (configuredName) return configuredName;
-
-  const value = model.base_url.trim();
+export function modelProviderDomain(baseUrl: string): string {
+  const value = baseUrl.trim();
   try {
     return new URL(value).hostname.toLowerCase() || value;
   } catch {
@@ -14,4 +11,8 @@ export function modelProviderName(model: Pick<Model, "group_name" | "base_url">)
       return value;
     }
   }
+}
+
+export function modelProviderName(model: Pick<Model, "group_name" | "base_url">): string {
+  return model.group_name?.trim() || modelProviderDomain(model.base_url);
 }

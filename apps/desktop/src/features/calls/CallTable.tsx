@@ -65,12 +65,6 @@ export function CallTable({ calls, onDetails }: { calls: LlmCall[]; onDetails: (
       render: (call) =>
         call.route === "cursor_official" ? t("Cursor 官方") : "BYOK",
     },
-
-    // { key: "model_hash", header: "Model Hash", render: (call) => value(call.model_hash), title: (call) => call.model_hash ?? undefined },
-    // { key: "provider_type", header: t("供应商类型"), render: (call) => call.provider_type },
-    // { key: "provider_url", header: t("供应商地址"), render: (call) => call.provider_url, title: (call) => call.provider_url },
-    // { key: "request_type", header: t("最终请求类型"), render: (call) => call.request_type },
-    // { key: "request_url", header: t("最终请求地址"), render: (call) => call.request_url, title: (call) => call.request_url },
     {
       key: "finish_reason",
       header: "Finish Reason",

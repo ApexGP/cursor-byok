@@ -1,7 +1,6 @@
 import { useRef } from "react";
 import type { ModelInput, ModelType } from "../../shared/api";
-import { defaultCustomHeadersText } from "../../shared/utils/modelDefaults";
-import { modelPresets, presetEndpoint, trimTrailingSlash, type ModelPreset } from "../../shared/utils/modelPresets";
+import { modelPresets, presetEndpoint, presetName, trimTrailingSlash, type ModelPreset } from "../../shared/utils/modelPresets";
 import { Button } from "../../shared/ui/Button";
 import { Checkbox } from "../../shared/ui/Checkbox";
 import { FormField, SecretTextInput, TextInput } from "../../shared/ui/FormControls";
@@ -11,45 +10,7 @@ import { Switch } from "../../shared/ui/Switch";
 import { claudeIcon, openAiIcon } from "../../shared/ui/icons";
 import { CursorPresetChips } from "./CursorPresetChips";
 import styles from "./CursorSettings.module.scss";
-
-export type CursorModelDraft = {
-  providerId: string;
-  model: ModelInput;
-  openAIExtraParamsText: string;
-  customHeadersText: string;
-  anthropicExtraParamsText: string;
-};
-
-export const emptyCursorModelDraft = (): CursorModelDraft => ({
-  providerId: "builtin/openai",
-  model: {
-    sort_order: 0,
-    display_name: "",
-    group_name: null,
-    type: "openai",
-    base_url: "",
-    use_full_url: false,
-    api_key: "",
-    tooltip_data: "",
-    model_id: "",
-    reasoning_effort: null,
-    openai_endpoint: "/v1/responses",
-    openai_extra_params_enabled: false,
-    openai_extra_params: {},
-    custom_headers_enabled: false,
-    custom_headers: {},
-    anthropic_extra_params_enabled: false,
-    anthropic_extra_params: {},
-    context_window_tokens: null,
-    max_completion_tokens: null,
-    anthropic_max_tokens: null,
-    anthropic_thinking_effort: "xhigh",
-    thinking_budget_tokens: null,
-  },
-  openAIExtraParamsText: "{}",
-  customHeadersText: defaultCustomHeadersText,
-  anthropicExtraParamsText: "{}",
-});
+import type { CursorModelDraft } from "./modelDraft";
 
 export function CursorModelEditor({ draft, modelOptions, discovering, onChange, onDiscover }: {
   draft: CursorModelDraft;
@@ -68,7 +29,6 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
     const endpoint = preset ? presetEndpoint(preset, type) : null;
     onChange({
       ...draft,
-      providerId: `builtin/${type}`,
       model: {
         ...draft.model,
         type,
@@ -113,7 +73,7 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
         api_key: sameProvider ? draft.model.api_key : "",
         model_id: first?.model_id ?? draft.model.model_id,
         display_name: first?.display_name ?? draft.model.display_name,
-        tooltip_data: !draft.model.tooltip_data.trim() || draft.model.tooltip_data === t("备注") ? preset.name : draft.model.tooltip_data,
+        tooltip_data: !draft.model.tooltip_data.trim() || draft.model.tooltip_data === t("备注") ? presetName(preset) : draft.model.tooltip_data,
         context_window_tokens: first?.context_window_tokens ?? draft.model.context_window_tokens,
         ...(draft.model.type === "openai"
           ? { max_completion_tokens: first?.max_output_tokens ?? draft.model.max_completion_tokens }
@@ -132,19 +92,15 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
       ? "https://api.anthropic.com"
       : "https://api.openai.com";
 
-  const providerOptions = [
-    { value: "builtin/openai", label: "OpenAI", icon: openAiIcon },
-    { value: "builtin/anthropic", label: "Anthropic", icon: claudeIcon },
+  const modelTypeOptions = [
+    { value: "openai", label: "OpenAI", icon: openAiIcon },
+    { value: "anthropic", label: "Anthropic", icon: claudeIcon },
   ];
-  const setProvider = (providerId: string) => {
-    if (providerId === "builtin/openai") setType("openai");
-    if (providerId === "builtin/anthropic") setType("anthropic");
-  };
 
   return <div className={styles.editor}>
     <CursorPresetChips type={draft.model.type} baseUrl={draft.model.base_url} onPick={applyPreset} />
     <div className={styles.grid}>
-      <FormField label={t("模型类型")}><Select ariaLabel={t("模型类型")} value={draft.providerId} options={providerOptions} onChange={setProvider} /></FormField>
+      <FormField label={t("模型类型")}><Select ariaLabel={t("模型类型")} value={draft.model.type} options={modelTypeOptions} onChange={(value) => { if (value === "openai" || value === "anthropic") setType(value); }} /></FormField>
       {draft.model.type === "openai" && <FormField label={t("请求协议")} hint={t("只决定请求与响应的格式，不会改变请求地址。")}> <Select ariaLabel={t("请求协议")} value={draft.model.openai_endpoint} options={[
         { value: "/v1/responses", label: "Responses API" },
         { value: "/v1/chat/completions", label: "Chat Completions API" },
@@ -156,7 +112,7 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
       </div>
       <FormField label="API Key" hint={t("访问模型服务所需的密钥。")}> <SecretTextInput placeholder="sk-xxxxxx" autoComplete="off" value={draft.model.api_key} onChange={(event) => setModel({ api_key: event.target.value })} /></FormField>
 
-      <FormField label={t("模型名称")} hint={t("可以直接输入模型标识，也可以读取接口返回的模型列表。")}><Combobox ref={modelCombobox} value={draft.model.model_id} options={combinedOptions} placeholder="gpt-5" append={<Button className={styles.discoverButton} disabled={discovering || !canDiscover} onClick={() => void discoverModels()}>{discovering ? t("获取中…") : t("获取模型")}</Button>} onChange={(model_id) => setModel({ model_id, display_name: draft.model.display_name || model_id })} /></FormField>
+      <FormField label={t("模型名称")} hint={t("可以直接输入模型标识，也可以读取接口返回的模型列表。")}><Combobox ref={modelCombobox} value={draft.model.model_id} options={combinedOptions} placeholder="gpt-5" toggleAriaLabel={t("打开模型列表")} append={<Button className={styles.discoverButton} disabled={discovering || !canDiscover} onClick={() => void discoverModels()}>{discovering ? t("获取中…") : t("获取模型")}</Button>} onChange={(model_id) => setModel({ model_id, display_name: draft.model.display_name || model_id })} /></FormField>
       <FormField label={t("显示名称")} hint={t("仅用于界面展示，不会改变发送给模型服务的模型名称。")}> <TextInput placeholder={t("例如：主力模型")} value={draft.model.display_name} onChange={(event) => setModel({ display_name: event.target.value })} /></FormField>
       <FormField className={styles.fullWidth} label={t("备注")} hint={t("显示在 Cursor 模型说明中。")}> <TextInput placeholder={t("请输入模型备注")} value={draft.model.tooltip_data} onChange={(event) => setModel({ tooltip_data: event.target.value })} /></FormField>
 

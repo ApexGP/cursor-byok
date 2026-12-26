@@ -223,9 +223,8 @@ fn capture_decode_failure(
     if payload.len() > MAX_CAPTURED_BYTES {
         return Err(std::io::Error::other("payload exceeds capture limit"));
     }
-    let directory = crate::config::managed_data_dir()
+    let directory = crate::config::managed_logs_dir()
         .map_err(|error| std::io::Error::other(error.to_string()))?
-        .join("logs")
         .join("bidi-decode-failures");
     std::fs::create_dir_all(&directory)?;
     let safe_request_id = request_id

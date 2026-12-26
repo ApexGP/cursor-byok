@@ -1,4 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
+import { isNativeDesktop } from "../shared/native/platform";
 import { setRuntimeLocale, type Locale } from "./runtime";
 
 export type LocalePreference = "system" | Locale;
@@ -11,7 +13,16 @@ type I18nSnapshot = {
 const storageKey = "cursor-byok.locale";
 const listeners = new Set<() => void>();
 let initialized = false;
+let syncedTrayLocale: Locale | null = null;
 let snapshot: I18nSnapshot = { preference: "system", locale: "en-US" };
+
+function syncTrayLocale(locale: Locale) {
+  if (!isNativeDesktop() || syncedTrayLocale === locale) return;
+  syncedTrayLocale = locale;
+  void invoke<void>("set_tray_locale", { locale }).catch(() => {
+    if (syncedTrayLocale === locale) syncedTrayLocale = null;
+  });
+}
 
 function isLocale(value: string | null): value is Locale {
   return value === "zh-CN" || value === "en-US" || value === "pt-BR";
@@ -44,6 +55,7 @@ function applyPreference(preference: LocalePreference, notify: boolean) {
   snapshot = { preference, locale };
   setRuntimeLocale(locale);
   document.documentElement.lang = locale;
+  syncTrayLocale(locale);
   if (notify && changed) listeners.forEach((listener) => listener());
 }
 

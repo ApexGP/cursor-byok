@@ -6,6 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 
 use crate::{Error, Result};
 
+pub const LOG_DIRECTORY_NAME: &str = "logs";
+pub const LOG_FILE_PREFIX: &str = "cursor-byok";
+pub const LOG_FILE_SUFFIX: &str = "log";
+
 const DATA_DIR_NAME: &str = ".cursor-byok-v3";
 const DATABASE_FILE_NAME: &str = "cursor-byok.db";
 const DEFAULT_PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -19,6 +23,10 @@ pub fn managed_data_dir() -> Result<PathBuf> {
     #[cfg(unix)]
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
     Ok(data_dir)
+}
+
+pub fn managed_logs_dir() -> Result<PathBuf> {
+    Ok(managed_data_dir()?.join(LOG_DIRECTORY_NAME))
 }
 
 #[derive(Clone)]

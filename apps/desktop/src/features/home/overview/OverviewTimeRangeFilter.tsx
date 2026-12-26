@@ -1,11 +1,11 @@
-import { autoUpdate, computePosition, flip, offset, shift, size } from "@floating-ui/dom";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useId } from "react";
 import { createPortal } from "react-dom";
 import { parseTimeInput } from "../../../shared/utils/parseTimeInput";
 import controls from "../../../shared/ui/Controls.module.scss";
 import { Icon } from "../../../shared/ui/Icon";
 import { ModelSelect, type ModelSelectOption } from "../../../shared/ui/ModelSelect";
 import { TooltipTrigger } from "../../../shared/ui/TooltipTrigger";
+import { useFloatingPopover } from "../../../shared/ui/useFloatingPopover";
 import { refreshIcon } from "../../../shared/ui/icons";
 import styles from "./OverviewTimeRangeFilter.module.scss";
 
@@ -41,34 +41,17 @@ export function OverviewTimeRangeFilter({ value, quick, customOpen, customStart,
     { value: "four-hours", label: t("近4小时") },
     { value: "twenty-four-hours", label: t("近24小时") },
   ];
-  const customButton = useRef<HTMLButtonElement>(null);
-  const popover = useRef<HTMLDivElement>(null);
   const popoverId = useId();
-  const [position, setPosition] = useState({ left: 0, top: 0, width: 300, maxHeight: 480 });
-
-  useLayoutEffect(() => {
-    if (!customOpen || !customButton.current || !popover.current) return;
-    return autoUpdate(customButton.current, popover.current, () => void computePosition(customButton.current!, popover.current!, {
-      placement: "bottom-end",
-      middleware: [offset(5), flip({ padding: 10 }), shift({ padding: 10 }), size({
-        padding: 10,
-        apply: ({ availableHeight }) => setPosition((current) => ({
-          ...current,
-          maxHeight: Math.max(240, availableHeight),
-        })),
-      })],
-    }).then(({ x, y }) => setPosition((current) => ({ ...current, left: x, top: y }))));
-  }, [customOpen]);
-
-  useEffect(() => {
-    if (!customOpen) return;
-    const closeOutside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!customButton.current?.contains(target) && !popover.current?.contains(target)) onCustomOpenChange(false);
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    return () => document.removeEventListener("pointerdown", closeOutside);
-  }, [customOpen, onCustomOpenChange]);
+  const { triggerRef, floatingRef, position, floatingProps } = useFloatingPopover<HTMLButtonElement, HTMLDivElement>({
+    open: customOpen,
+    onClose: () => onCustomOpenChange(false),
+    placement: "bottom-end",
+    offsetPx: 5,
+    padding: 10,
+    matchReferenceWidth: false,
+    minHeight: 240,
+    returnFocusOnClose: true,
+  });
 
   const parsedStart = parseTimeInput(customStart);
   const parsedEnd = parseTimeInput(customEnd);
@@ -82,7 +65,7 @@ export function OverviewTimeRangeFilter({ value, quick, customOpen, customStart,
         onClick={() => onSelect(preset.value)}
       >{preset.label}</button>)}
       <button
-        ref={customButton}
+        ref={triggerRef}
         type="button"
         aria-haspopup="dialog"
         aria-controls={customOpen ? popoverId : undefined}
@@ -96,18 +79,16 @@ export function OverviewTimeRangeFilter({ value, quick, customOpen, customStart,
     </button></TooltipTrigger>
     {customOpen && createPortal(<div
       id={popoverId}
-      ref={popover}
+      ref={floatingRef}
       className={styles.popover}
       role="dialog"
       aria-label={t("自定义概览筛选")}
-      style={position}
-      onPointerDown={(event) => event.stopPropagation()}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          onCustomOpenChange(false);
-          customButton.current?.focus();
-        }
+      {...floatingProps}
+      style={{
+        left: position?.left ?? 0,
+        top: position?.top ?? 0,
+        maxHeight: position?.maxHeight,
+        visibility: position ? "visible" : "hidden",
       }}
     >
       <div className={styles.quickPresets} aria-label={t("快捷时间范围")}>

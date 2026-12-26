@@ -4,6 +4,7 @@ import { diagnosticsStore, useDiagnosticsStore } from "../../shared/diagnostics/
 import type { DiagnosticsReportDetail } from "../../shared/diagnostics/types";
 import { Modal } from "../../shared/ui/Modal";
 import { useMessage } from "../../shared/ui/message";
+import { errorMessage } from "../../shared/utils/error";
 import styles from "./DiagnosticsDialog.module.scss";
 
 export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -33,7 +34,7 @@ export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: (
         if (active) setDetail(next);
       })
       .catch((cause) => {
-        if (active) message(cause instanceof Error ? cause.message : String(cause));
+        if (active) message(errorMessage(cause));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -51,14 +52,18 @@ export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: (
       message(t("已上传诊断包并打开 GitHub，请检查后点击 Submit"));
       onClose();
     } catch (cause) {
-      message(cause instanceof Error ? cause.message : String(cause));
+      message(errorMessage(cause));
     }
   };
+
+  const multiReport = reports.length > 1;
+  const selectedReport = reports.find((report) => report.reportId === selectedId) ?? reports[0] ?? null;
 
   return <Modal
     open={open}
     title={t("检测到问题")}
     wide
+    fullHeight
     busy={busy}
     onClose={onClose}
     onSubmit={() => void createIssue()}
@@ -71,13 +76,13 @@ export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: (
           disabled={busy}
           onClick={() => {
             void diagnosticsStore.dismiss(selectedId).catch((cause) =>
-              message(cause instanceof Error ? cause.message : String(cause)));
+              message(errorMessage(cause)));
           }}
         >{t("忽略此问题")}</button>
       : undefined}
   >
-    <div className={styles.layout}>
-      <nav className={styles.list} aria-label={t("问题列表")}>
+    <div className={[styles.layout, !multiReport && styles.single].filter(Boolean).join(" ")}>
+      {multiReport && <nav className={styles.list} aria-label={t("问题列表")}>
         {reports.map((report) => <button
           type="button"
           key={report.reportId}
@@ -90,9 +95,15 @@ export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: (
             {report.occurrences > 1 ? t("出现 {count} 次", { count: report.occurrences }) : report.severity}
           </span>
         </button>)}
-        {reports.length === 0 && <span className={styles.empty}>{t("没有待处理的问题")}</span>}
-      </nav>
+      </nav>}
       <section className={styles.detail}>
+        {!multiReport && selectedReport && <div className={styles.singleHeader}>
+          <span className={styles.code}>{selectedReport.code}</span>
+          <span className={styles.singleSummary} title={selectedReport.summary}>{selectedReport.summary}</span>
+          <span className={styles.meta}>
+            {selectedReport.occurrences > 1 ? t("出现 {count} 次", { count: selectedReport.occurrences }) : selectedReport.severity}
+          </span>
+        </div>}
         {error && <div className={styles.error}>{error}</div>}
         {loading && <div className={styles.empty}>{t("加载中…")}</div>}
         {!loading && detail && <>
@@ -104,7 +115,9 @@ export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: (
             <pre>{JSON.stringify(detail.diagnosticJson, null, 2)}</pre>
           </details>
         </>}
-        {!loading && !detail && <div className={styles.empty}>{t("选择左侧问题查看详情")}</div>}
+        {!loading && !detail && (reports.length === 0
+          ? <div className={styles.empty}>{t("没有待处理的问题")}</div>
+          : multiReport && <div className={styles.empty}>{t("选择左侧问题查看详情")}</div>)}
       </section>
     </div>
     {uploadingReportId && <span className={styles.uploading}>{t("正在上传诊断包…")}</span>}

@@ -1,9 +1,14 @@
+import type { Locale } from "../i18n/runtime";
 import { installDemoApi } from "./api";
 
 installDemoApi();
 
+const supportedLocales = new Set<Locale>(["zh-CN", "en-US", "pt-BR"]);
 const params = new URLSearchParams(window.location.search);
-const locale = params.get("locale") === "en-US" ? "en-US" : "zh-CN";
+const requestedLocale = params.get("locale");
+const locale: Locale = requestedLocale && supportedLocales.has(requestedLocale as Locale)
+  ? (requestedLocale as Locale)
+  : "zh-CN";
 const theme = params.get("theme") === "default-light" ? "default-light" : "default-dark";
 
 document.documentElement.dataset.platform = "macos";

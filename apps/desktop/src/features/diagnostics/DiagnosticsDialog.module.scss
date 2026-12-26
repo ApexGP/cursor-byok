@@ -2,17 +2,19 @@
 
 .layout {
   display: grid;
-  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  grid-template-columns: minmax(170px, 210px) minmax(0, 1fr);
+  align-items: start;
   gap: 12px;
-  min-height: 320px;
+}
+
+.single {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .list {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 480px;
-  overflow: auto;
 }
 
 .item {
@@ -56,6 +58,35 @@
   min-width: 0;
 }
 
+.singleHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--vscode-editorWidget-border);
+  border-radius: 6px;
+  background: var(--vscode-editor-background);
+
+  .code,
+  .meta {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+}
+
+.singleSummary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notice {
+  margin: 0;
+}
+
 .notice,
 .error,
 .empty,
@@ -70,10 +101,9 @@
 
 .preview,
 .json pre {
-  max-height: 360px;
   margin: 0;
   padding: 10px;
-  overflow: auto;
+  overflow-x: auto;
   border: 1px solid var(--vscode-editorWidget-border);
   border-radius: 6px;
   background: var(--vscode-textCodeBlock-background);
@@ -82,6 +112,10 @@
   font-size: type.$font-size-xs;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.json pre {
+  margin-top: 6px;
 }
 
 .json summary {

@@ -62,9 +62,7 @@ pub struct BundleLink {
 
 /// Assembles a report from the hub's stored event plus collected evidence.
 pub async fn build_report(hub: &DiagnosticsHub, report_id: &str) -> Result<DiagnosticReport> {
-    let log_dir = crate::config::managed_data_dir()
-        .ok()
-        .map(|dir| dir.join("logs"));
+    let log_dir = crate::config::managed_logs_dir().ok();
     let state_db = crate::local_app::cursor_state_db_path().unwrap_or_default();
     let cursor_version = detect_cursor_version(hub.database_store()).await;
     build_report_inner(

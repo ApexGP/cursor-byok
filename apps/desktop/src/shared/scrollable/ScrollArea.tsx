@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -73,6 +74,43 @@ function normalizeWheelDelta(event: WheelEvent, viewportHeight: number): number 
   return deltaY
 }
 
+function hasScrollableDescendant(
+  target: EventTarget | null,
+  viewport: HTMLElement,
+  deltaY: number
+): boolean {
+  let current: Element | null =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null
+
+  if (!current || !viewport.contains(current)) return false
+
+  while (current && current !== viewport) {
+    if (current.scrollHeight > current.clientHeight + 1) {
+      const { overflowY } = window.getComputedStyle(current)
+      if (
+        overflowY === "auto" ||
+        overflowY === "scroll" ||
+        overflowY === "overlay"
+      ) {
+        const canScrollUp = deltaY < 0 && current.scrollTop > 0
+        const canScrollDown =
+          deltaY > 0 &&
+          current.scrollTop + current.clientHeight < current.scrollHeight - 1
+        if (canScrollUp || canScrollDown) {
+          return true
+        }
+      }
+    }
+    current = current.parentElement
+  }
+
+  return false
+}
+
 export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
   function ScrollArea(props, forwardedRef) {
     const {
@@ -100,6 +138,7 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
     const localContentRef = useRef<HTMLDivElement | null>(null)
     const trackRef = useRef<HTMLDivElement | null>(null)
     const thumbRef = useRef<HTMLDivElement | null>(null)
+    const onReadyRef = useRef(onReady)
     const dragRef = useRef<{
       pointerId: number
       pointerOffsetY: number
@@ -121,9 +160,13 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
 
     useImperativeHandle(forwardedRef, () => hostRef.current as HTMLDivElement)
 
+    useLayoutEffect(() => {
+      onReadyRef.current = onReady
+    }, [onReady])
+
     useEffect(() => {
-      onReady?.(api)
-    }, [api, onReady])
+      onReadyRef.current?.(api)
+    }, [api])
 
     const setViewportRef = useCallback(
       (node: HTMLDivElement | null) => {
@@ -267,19 +310,27 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(
 
       const handleWheel = (event: WheelEvent) => {
         if (event.defaultPrevented || event.ctrlKey) return
+        if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
 
         const metrics = metricsRef.current
         if (!metrics.isScrollable) return
 
         const deltaY = normalizeWheelDelta(event, metrics.viewportHeight)
         if (deltaY === 0) return
+        if (hasScrollableDescendant(event.target, viewport, deltaY)) return
+
+        const currentTop = viewport.scrollTop
+        if (
+          (deltaY < 0 && currentTop <= 0) ||
+          (deltaY > 0 && currentTop >= metrics.maxScrollTop)
+        ) {
+          return
+        }
+        const nextTop = clamp(currentTop + deltaY, 0, metrics.maxScrollTop)
+        if (nextTop === currentTop) return
 
         event.preventDefault()
         event.stopPropagation()
-
-        const currentTop = viewport.scrollTop
-        const nextTop = clamp(currentTop + deltaY, 0, metrics.maxScrollTop)
-        if (nextTop === currentTop) return
 
         scrollToNow(nextTop, true, metrics.maxScrollTop)
       }

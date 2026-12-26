@@ -5,7 +5,8 @@ import { Button } from "../../shared/ui/Button";
 import { FormField, TextInput } from "../../shared/ui/FormControls";
 import { TitledCard } from "../../shared/ui/TitledCard";
 import { useMessage } from "../../shared/ui/message";
-import styles from "./ProxySettingsCard.module.scss";
+import { errorMessage } from "../../shared/utils/error";
+import cardStyles from "./SettingsCard.module.scss";
 
 type PricingDraft = {
   input_per_million: string;
@@ -28,7 +29,11 @@ function formatPrice(value: number) {
 }
 
 function parsePrice(value: string, label: string) {
-  const price = Number(value);
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error(t("{label}必须是非负数", { label }));
+  }
+  const price = Number(trimmed);
   if (!Number.isFinite(price) || price < 0) {
     throw new Error(t("{label}必须是非负数", { label }));
   }
@@ -74,7 +79,7 @@ export function PricingSettingsCard() {
         message(t("定价设置已保存"));
       }
     } catch (cause) {
-      message(cause instanceof Error ? cause.message : String(cause));
+      message(errorMessage(cause));
     } finally {
       setSaving(false);
     }
@@ -85,7 +90,7 @@ export function PricingSettingsCard() {
   };
 
   const action = editing ? (
-    <div className={styles.actionGroup}>
+    <div className={cardStyles.actionGroup}>
       <Button size="small" disabled={saving} onClick={restoreDefault}>{t("恢复默认")}</Button>
       <Button size="small" disabled={saving} onClick={cancel}>{t("取消")}</Button>
       <Button variant="primary" size="small" disabled={saving} onClick={() => void save()}>
@@ -93,15 +98,15 @@ export function PricingSettingsCard() {
       </Button>
     </div>
   ) : (
-    <button type="button" className={styles.headerAction} onClick={edit}>{t("编辑")}</button>
+    <button type="button" className={cardStyles.headerAction} onClick={edit}>{t("编辑")}</button>
   );
 
   return (
     <TitledCard title={t("Token 定价")} action={action}>
-      <div className={styles.content}>
+      <div className={cardStyles.content}>
         <small>{t("用于首页价值估算的 Token 单价，单位：美元 / 百万 Token。")}</small>
         {editing ? (
-          <div className={styles.customFields}>
+          <div className={cardStyles.fields}>
             <FormField label={t("输入价格（$/1M）")}>
               <TextInput
                 type="number"
@@ -141,21 +146,21 @@ export function PricingSettingsCard() {
           </div>
         ) : (
           <>
-            <div className={styles.row}>
+            <div className={cardStyles.row}>
               <strong>{t("输入价格（$/1M）")}</strong>
-              <span className={styles.value}>{formatPrice(pricing.input_per_million)}</span>
+              <span className={cardStyles.value}>{formatPrice(pricing.input_per_million)}</span>
             </div>
-            <div className={styles.row}>
+            <div className={cardStyles.row}>
               <strong>{t("输出价格（$/1M）")}</strong>
-              <span className={styles.value}>{formatPrice(pricing.output_per_million)}</span>
+              <span className={cardStyles.value}>{formatPrice(pricing.output_per_million)}</span>
             </div>
-            <div className={styles.row}>
+            <div className={cardStyles.row}>
               <strong>{t("缓存读取价格（$/1M）")}</strong>
-              <span className={styles.value}>{formatPrice(pricing.cache_read_per_million)}</span>
+              <span className={cardStyles.value}>{formatPrice(pricing.cache_read_per_million)}</span>
             </div>
-            <div className={styles.row}>
+            <div className={cardStyles.row}>
               <strong>{t("缓存写入价格（$/1M）")}</strong>
-              <span className={styles.value}>{formatPrice(pricing.cache_write_per_million)}</span>
+              <span className={cardStyles.value}>{formatPrice(pricing.cache_write_per_million)}</span>
             </div>
           </>
         )}

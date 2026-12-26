@@ -1,9 +1,9 @@
-import { autoUpdate, computePosition, flip, offset, shift, size } from "@floating-ui/dom";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon, type IconProps } from "./Icon";
 import { checkIcon, chevronDownIcon, windowCloseIcon } from "./icons";
 import { VirtualList } from "../virtual/VirtualList";
+import { useFloatingPopover } from "./useFloatingPopover";
 import styles from "./ModelSelect.module.scss";
 
 export type ModelSelectOption = {
@@ -72,33 +72,20 @@ function GroupCheckbox({ label, options, selected, onChange }: {
 
 export function ModelSelect(props: ModelSelectProps) {
   const { label, options, disabled, mode } = props;
-  const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const menu = useRef<HTMLDivElement>(null);
   const firstOption = useRef<HTMLLabelElement>(null);
   const menuId = useId();
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState({ left: 0, top: 0, width: 220, maxHeight: 280 });
   const items = useMemo(() => groupedItems(options), [options]);
   const selected = useMemo(
     () => new Set(mode === "multiple" ? props.value : [props.value]),
     [mode, props.value],
   );
-
-  useLayoutEffect(() => {
-    if (!open || !root.current || !menu.current) return;
-    return autoUpdate(root.current, menu.current, () => void computePosition(root.current!, menu.current!, {
-      placement: "bottom-start",
-      middleware: [offset(5), flip({ padding: 10 }), shift({ padding: 10 }), size({
-        padding: 10,
-        apply: ({ rects, availableHeight }) => setPosition((current) => ({
-          ...current,
-          width: rects.reference.width,
-          maxHeight: Math.max(120, availableHeight),
-        })),
-      })],
-    }).then(({ x, y }) => setPosition((current) => ({ ...current, left: x, top: y }))));
-  }, [open]);
+  const { triggerRef, floatingRef, position, floatingProps } = useFloatingPopover<HTMLDivElement, HTMLDivElement>({
+    open,
+    onClose: () => setOpen(false),
+  });
+  const hasPosition = position !== null;
 
   const close = () => {
     setOpen(false);
@@ -106,15 +93,10 @@ export function ModelSelect(props: ModelSelectProps) {
   };
 
   useEffect(() => {
-    if (!open) return;
-    firstOption.current?.focus();
-    const closeOutside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!root.current?.contains(target) && !menu.current?.contains(target)) close();
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    return () => document.removeEventListener("pointerdown", closeOutside);
-  }, [open]);
+    if (open && hasPosition) {
+      firstOption.current?.focus();
+    }
+  }, [hasPosition, open]);
 
   const summary = mode === "multiple"
     ? props.value.length === 0 ? t("全部") : t("已选 {count} 项", { count: props.value.length })
@@ -141,13 +123,11 @@ export function ModelSelect(props: ModelSelectProps) {
 
   const openMenu = () => {
     if (disabled) return;
-    const width = root.current?.getBoundingClientRect().width;
-    if (width) setPosition((current) => ({ ...current, width }));
     setOpen(true);
   };
 
   return <>
-    <div ref={root} className={styles.target} data-open={open || undefined} data-disabled={disabled || undefined}>
+    <div ref={triggerRef} className={styles.target} data-open={open || undefined} data-disabled={disabled || undefined}>
       <button
         ref={trigger}
         type="button"
@@ -171,19 +151,24 @@ export function ModelSelect(props: ModelSelectProps) {
     </div>
     {open && createPortal(<div
       id={menuId}
-      ref={menu}
+      ref={floatingRef}
       className={styles.menu}
       aria-label={label}
-      style={position}
-      onPointerDown={(event) => event.stopPropagation()}
-      onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); close(); } }}
+      {...floatingProps}
+      style={{
+        left: position?.left ?? 0,
+        top: position?.top ?? 0,
+        width: position?.width,
+        maxHeight: position?.maxHeight,
+        visibility: position ? "visible" : "hidden",
+      }}
     >
       <div
         className={styles.listFrame}
         role="listbox"
         aria-label={label}
         aria-multiselectable={mode === "multiple" ? "true" : undefined}
-        style={{ height: Math.min(items.length * 32, Math.max(32, position.maxHeight - (mode === "multiple" ? 45 : 0))) }}
+        style={{ height: Math.min(items.length * 32, Math.max(32, (position?.maxHeight ?? 280) - (mode === "multiple" ? 45 : 0))) }}
       ><VirtualList
           items={items}
           itemKey="key"

@@ -1,8 +1,9 @@
 @use "../../styles/typography" as type;
+@use "../../styles/zindex" as z;
 
 .root {
   position: fixed;
-  z-index: 15000;
+  z-index: z.$z-tooltip;
   max-width: 420px;
   max-height: calc(100vh - 24px);
   overflow-y: auto;
@@ -14,6 +15,7 @@
   box-shadow: var(--oa-tooltip-shadow);
   font-size: type.$font-size-xs;
   line-height: 1.5;
+  white-space: pre-line;
   overflow-wrap: anywhere;
 
   scrollbar-width: thin;

@@ -1,7 +1,7 @@
 import { formatCompactInteger, formatInteger } from "../../../shared/utils/numberFormat";
 import { useAppStore } from "../../../shared/store/appStore";
 import { Icon } from "../../../shared/ui/Icon";
-import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
+import { TooltipTrigger } from "../../../shared/ui/TooltipTrigger";
 import { informationOutlineIcon } from "../../../shared/ui/icons";
 import { CacheHitRateChart } from "./CacheHitRateChart";
 import styles from "./HomeMetrics.module.scss";
@@ -36,27 +36,6 @@ function priceTokens(tokens: number, pricePerMillion: number) {
 
 function formatUSD(value: number) {
   return `$${value.toFixed(2)}`;
-}
-
-function elementAnchor(element: HTMLElement): TooltipAnchor {
-  return {
-    contextElement: element,
-    getBoundingClientRect: () => element.getBoundingClientRect(),
-  };
-}
-
-function InfoTooltip({ content }: { content: string }) {
-  const { show, hide } = useTooltip();
-
-  return <button
-    type="button"
-    className={styles.info}
-    aria-label={t("查看说明")}
-    onMouseEnter={(event) => show(elementAnchor(event.currentTarget), undefined, <div className={styles.tooltipText}>{content}</div>)}
-    onMouseLeave={hide}
-    onFocus={(event) => show(elementAnchor(event.currentTarget), undefined, <div className={styles.tooltipText}>{content}</div>)}
-    onBlur={hide}
-  ><Icon icon={informationOutlineIcon} size="1.1em" /></button>;
 }
 
 export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsData; refreshVersion?: number }) {
@@ -136,11 +115,25 @@ export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsDat
   return <div className={styles.scroller}>
     <section className={styles.root} aria-label={t("调用统计")}>
       <article className={styles.metric}>
-        <div className={styles.label}>{t("缓存命中率")}<InfoTooltip content={cacheTooltip} /></div>
+        <div className={styles.label}>
+          {t("缓存命中率")}
+          <TooltipTrigger label={<div className={styles.tooltipText}>{cacheTooltip}</div>}>
+            <button type="button" className={styles.info} aria-label={t("查看说明")}>
+              <Icon icon={informationOutlineIcon} size="1.1em" />
+            </button>
+          </TooltipTrigger>
+        </div>
         <CacheHitRateChart rate={defaultCacheHitRate ?? 0} animationKey={refreshVersion} />
       </article>
       <article className={styles.metric}>
-        <div className={styles.label}>{t("LLM 调用")}<InfoTooltip content={callsTooltip} /></div>
+        <div className={styles.label}>
+          {t("LLM 调用")}
+          <TooltipTrigger label={<div className={styles.tooltipText}>{callsTooltip}</div>}>
+            <button type="button" className={styles.info} aria-label={t("查看说明")}>
+              <Icon icon={informationOutlineIcon} size="1.1em" />
+            </button>
+          </TooltipTrigger>
+        </div>
         <div className={styles.body}>
           <div className={styles.value} title={formatInteger(data.llmCalls)}>{formatCompactInteger(data.llmCalls)}</div>
           <div className={styles.secondary}>{t("成功 {successful} / 异常 {failed}", {
@@ -150,14 +143,28 @@ export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsDat
         </div>
       </article>
       <article className={styles.metric}>
-        <div className={styles.label}>{t("Token 消耗")}<InfoTooltip content={tokensTooltip} /></div>
+        <div className={styles.label}>
+          {t("Token 消耗")}
+          <TooltipTrigger label={<div className={styles.tooltipText}>{tokensTooltip}</div>}>
+            <button type="button" className={styles.info} aria-label={t("查看说明")}>
+              <Icon icon={informationOutlineIcon} size="1.1em" />
+            </button>
+          </TooltipTrigger>
+        </div>
         <div className={styles.body}>
           <div className={styles.value} title={formatInteger(data.tokenUsage)}>{formatCompactInteger(data.tokenUsage)}</div>
           <div className={styles.secondary}>{t("提示词 {tokens}", { tokens: formatCompactInteger(data.promptTokens) })}</div>
         </div>
       </article>
       <article className={styles.metric}>
-        <div className={styles.label}>{t("价值估算")}<InfoTooltip content={costTooltip} /></div>
+        <div className={styles.label}>
+          {t("价值估算")}
+          <TooltipTrigger label={<div className={styles.tooltipText}>{costTooltip}</div>}>
+            <button type="button" className={styles.info} aria-label={t("查看说明")}>
+              <Icon icon={informationOutlineIcon} size="1.1em" />
+            </button>
+          </TooltipTrigger>
+        </div>
         <div className={styles.body}>
           <div className={styles.value} title={formatUSD(totalCost)}>{formatUSD(totalCost)}</div>
           <div className={styles.secondary}>{t("缓存读写 {cost}", { cost: formatUSD(cacheCost) })}</div>

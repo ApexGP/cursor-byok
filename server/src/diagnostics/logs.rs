@@ -9,11 +9,11 @@ use std::{
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
-use crate::diagnostics::redact::Redactor;
+use crate::{
+    config::{LOG_FILE_PREFIX, LOG_FILE_SUFFIX},
+    diagnostics::redact::Redactor,
+};
 
-/// Prefix/suffix used by the desktop's daily rolling log appender.
-const LOG_FILE_PREFIX: &str = "cursor-byok";
-const LOG_FILE_SUFFIX: &str = "log";
 const FILE_DATE_FORMAT: &str = "%Y-%m-%d";
 /// The design caps the log tail at 200 lines before the byte budget is applied.
 const MAX_LOG_LINES: usize = 200;

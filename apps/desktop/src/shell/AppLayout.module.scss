@@ -1,4 +1,5 @@
 @use "../styles/typography" as type;
+@use "../styles/zindex" as z;
 
 .root {
   --app-region-gap: 16px;
@@ -12,7 +13,7 @@
 
 .menuCard {
   position: fixed;
-  z-index: 10;
+  z-index: z.$z-sidebar;
   top: calc(var(--window-menu-top));
   bottom: var(--app-edge);
   left: var(--app-edge);
@@ -36,9 +37,21 @@
   flex: 1 1 auto;
   width: 100%;
   min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+  }
 }
 
 .navigationGroup {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   color: color-mix(in srgb, var(--vscode-descriptionForeground) 65%, transparent);
@@ -130,7 +143,7 @@
 
 .actionRegion {
   position: absolute;
-  z-index: 12500;
+  z-index: z.$z-action-region;
   top: var(--window-safe-top);
   right: max(var(--app-page-padding), calc((100% - var(--app-page-max-width)) / 2));
   height: calc(var(--app-content-top) - var(--window-safe-top));

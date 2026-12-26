@@ -20,6 +20,7 @@
     "allow-open-ca-install-terminal",
     "allow-check-portable-update",
     "allow-install-portable-update",
+    "allow-set-tray-locale",
     "clipboard-manager:allow-write-text",
     "autostart:default",
     {

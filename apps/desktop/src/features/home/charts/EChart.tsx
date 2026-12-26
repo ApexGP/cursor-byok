@@ -1,20 +1,21 @@
-import { BarChart, GaugeChart, LineChart } from "echarts/charts";
-import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from "echarts/components";
+import { BarChart, GaugeChart } from "echarts/charts";
+import { GridComponent, MarkLineComponent, TooltipComponent } from "echarts/components";
 import { getInstanceByDom, init, use, type EChartsCoreOption } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 import { useEffect, useRef, type MouseEventHandler } from "react";
 import styles from "./EChart.module.scss";
 
-use([BarChart, GaugeChart, LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer]);
+use([BarChart, GaugeChart, GridComponent, MarkLineComponent, TooltipComponent, CanvasRenderer]);
 
 type EChartProps = {
   option: EChartsCoreOption;
+  patchOption?: EChartsCoreOption;
   className?: string;
   onMouseEnter?: MouseEventHandler<HTMLDivElement>;
   onMouseLeave?: MouseEventHandler<HTMLDivElement>;
 };
 
-export function EChart({ option, className = styles.root, onMouseEnter, onMouseLeave }: EChartProps) {
+export function EChart({ option, patchOption, className = styles.root, onMouseEnter, onMouseLeave }: EChartProps) {
   const element = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -33,6 +34,12 @@ export function EChart({ option, className = styles.root, onMouseEnter, onMouseL
     const node = element.current;
     if (node) getInstanceByDom(node)?.setOption(option, { notMerge: true });
   }, [option]);
+
+  useEffect(() => {
+    if (!patchOption) return;
+    const node = element.current;
+    if (node) getInstanceByDom(node)?.setOption(patchOption, { notMerge: false });
+  }, [patchOption]);
 
   return <div ref={element} className={className} onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave} />;
 }

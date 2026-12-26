@@ -1,8 +1,9 @@
 @use "../styles/typography" as type;
+@use "../styles/zindex" as z;
 
 .root {
   position: fixed;
-  z-index: 12000;
+  z-index: z.$z-app-header;
   top: 0;
   right: 0;
   left: 0;

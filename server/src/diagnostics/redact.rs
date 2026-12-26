@@ -44,7 +44,7 @@ impl Redactor {
             .into_owned();
         output = patterns
             .linux_user_path
-            .replace_all(&output, "~")
+            .replace_all(&output, "${prefix}~")
             .into_owned();
         patterns.email.replace_all(&output, "[email]").into_owned()
     }
@@ -90,7 +90,16 @@ fn patterns() -> &'static Patterns {
         windows_user_path: Regex::new(r"(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s]+")
             .expect("valid windows path regex"),
         macos_user_path: Regex::new(r"(?i)/users/[^/\s]+").expect("valid macos path regex"),
-        linux_user_path: Regex::new(r"(?i)/home/[^/\s]+").expect("valid linux path regex"),
+        // Require a path-start boundary (start of text, delimiter, or empty-authority
+        // URI prefix like `file:///home/...` / `sqlite:///home/...`) so nested `/home/`
+        // segments inside URLs or repo paths (e.g. `/src/features/home/HomePage.tsx`)
+        // are not redacted. Exclude every single-character prefix delimiter from the
+        // username class so adjacent delimited paths (e.g. `PATH=/home/a:/home/b`)
+        // are all matched.
+        linux_user_path: Regex::new(
+            r#"(?i)(?P<prefix>^|[\s"'`(\[{<>=:,;|]|://|\bfile://localhost)/home/[^/\s"'`()\[\]{}<>=:,;|&?#]+"#,
+        )
+        .expect("valid linux path regex"),
         email: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
             .expect("valid email regex"),
     })
@@ -214,5 +223,104 @@ mod tests {
         ] {
             assert!(!output.contains(secret), "leaked {secret}: {output}");
         }
+    }
+
+    #[test]
+    fn redacts_linux_home_paths_across_boundaries() {
+        let redactor = Redactor::new();
+        let cases = [
+            ("/home/alice/project/foo.rs", "~/project/foo.rs"),
+            ("/home/alice", "~"),
+            ("/home/alice/", "~/"),
+            ("at /home/alice/app.rs:10", "at ~/app.rs:10"),
+            ("line1\n/home/alice/app.rs", "line1\n~/app.rs"),
+            (r#""/home/alice/.ssh/id_rsa""#, r#""~/.ssh/id_rsa""#),
+            (r#""/home/alice""#, r#""~""#),
+            ("'/home/alice/.bashrc'", "'~/.bashrc'"),
+            ("`/home/alice/work`", "`~/work`"),
+            ("(/home/alice/x)", "(~/x)"),
+            ("(/home/alice)", "(~)"),
+            ("[/home/alice/x]", "[~/x]"),
+            ("{/home/alice}", "{~}"),
+            ("<dir>/home/alice</dir>", "<dir>~</dir>"),
+            ("HOME=/home/alice", "HOME=~"),
+            ("path:/home/alice/a", "path:~/a"),
+            (
+                "PATH=/usr/bin:/home/alice/bin:/home/bob",
+                "PATH=/usr/bin:~/bin:~",
+            ),
+            ("dirs=/home/alice,/home/bob", "dirs=~,~"),
+            ("cd /home/alice;/home/bob/run", "cd ~;~/run"),
+            ("file:///home/alice/foo.rs", "file://~/foo.rs"),
+            ("file:///home/alice", "file://~"),
+            ("FILE:///HOME/Alice/foo.rs", "FILE://~/foo.rs"),
+            (
+                "file://localhost/home/alice/foo.rs",
+                "file://localhost~/foo.rs",
+            ),
+            (
+                "sqlite:///home/alice/.local/share/cursor-byok/app.db",
+                "sqlite://~/.local/share/cursor-byok/app.db",
+            ),
+            ("/HOME/Alice/work", "~/work"),
+            ("/Home/Alice.Smith_01/work", "~/work"),
+            (
+                "https://example.test/open?dir=/home/alice&line=10",
+                "https://example.test/open?dir=~&line=10",
+            ),
+            (
+                "/home/alice/project/src/features/home/HomePage.tsx:85:42",
+                "~/project/src/features/home/HomePage.tsx:85:42",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let output = redactor.redact(input);
+            assert_eq!(output, expected, "input: {input}");
+            assert_eq!(
+                redactor.redact(&output),
+                output,
+                "redaction not idempotent for: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_nested_home_segments_in_urls_and_paths() {
+        let redactor = Redactor::new();
+        let preserved = [
+            "http://127.0.0.1:59112/__byok-api__/src/features/home/HomePage.tsx:85:42",
+            "/app/src/features/home/useOverview.ts:12",
+            "/src/features/home/HomePage.tsx:85:42",
+            "src/features/home/HomePage.tsx:85:42",
+            "./home/HomePage.tsx:85:42",
+            "../home/HomePage.tsx:85:42",
+            "http://127.0.0.1:59112/home/HomePage.tsx:85:42",
+            "https://example.test/home/dashboard",
+            "http://127.0.0.1:59112/#/home/dashboard",
+            "http://home/page",
+            concat!(
+                "TypeError: Cannot read properties of undefined\n",
+                "    at HomePage (http://127.0.0.1:59112/__byok-api__/src/features/home/HomePage.tsx:85:42)\n",
+                "    at useOverview (http://127.0.0.1:59112/__byok-api__/src/features/home/useOverview.ts:12:5)"
+            ),
+        ];
+
+        for input in preserved {
+            assert_eq!(redactor.redact(input), input, "over-redacted: {input}");
+        }
+
+        let mixed = concat!(
+            "cwd=/home/alice/cursor-byok\n",
+            "    at HomePage (http://127.0.0.1:59112/__byok-api__/src/features/home/HomePage.tsx:85:42)"
+        );
+        let output = redactor.redact(mixed);
+        assert_eq!(
+            output,
+            concat!(
+                "cwd=~/cursor-byok\n",
+                "    at HomePage (http://127.0.0.1:59112/__byok-api__/src/features/home/HomePage.tsx:85:42)"
+            )
+        );
     }
 }

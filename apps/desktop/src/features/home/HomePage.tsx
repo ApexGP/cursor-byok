@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, type Overview } from "../../shared/api";
+import { useMemo, useState } from "react";
+import type { Overview } from "../../shared/api";
 import { ContributionCalendarChart } from "./charts/ContributionCalendarChart";
 import { DailyTokenUsageChart } from "./charts/DailyTokenUsageChart";
 import { HomeMetrics } from "./metrics/HomeMetrics";
@@ -11,20 +11,20 @@ import { appStore, useAppStore } from "../../shared/store/appStore";
 import { formatTimeInput, parseTimeInput } from "../../shared/utils/parseTimeInput";
 import { modelProviderName } from "../../shared/utils/modelProvider";
 import { claudeIcon, openAiIcon } from "../../shared/ui/icons";
-
-type TimeRange = { startMs: number; endMs: number };
+import { useOverview, type OverviewTimeRange } from "./useOverview";
 
 const CALENDAR_DAYS = 365;
 const DAY_MS = 24 * 60 * 60_000;
 
-function contributionCalendarData(overview: Overview, endMs: number) {
+function contributionCalendarData(overview: Overview) {
   const tokensByDate = new Map<string, number>();
   for (const bucket of overview.token_usage_series) {
     const date = new Date(bucket.bucket_start_ms).toISOString().slice(0, 10);
     const tokens = bucket.input_tokens + bucket.cache_read_tokens + bucket.cache_write_tokens + bucket.output_tokens;
     tokensByDate.set(date, (tokensByDate.get(date) ?? 0) + tokens);
   }
-  const lastDay = new Date(Math.max(0, endMs - 1));
+  const lastBucket = overview.token_usage_series.at(-1);
+  const lastDay = lastBucket ? new Date(lastBucket.bucket_start_ms) : new Date();
   lastDay.setUTCHours(0, 0, 0, 0);
   const firstDayMs = lastDay.getTime() - (CALENDAR_DAYS - 1) * DAY_MS;
   return Array.from({ length: CALENDAR_DAYS }, (_, offset) => {
@@ -33,7 +33,7 @@ function contributionCalendarData(overview: Overview, endMs: number) {
   });
 }
 
-function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new Date()): TimeRange {
+function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new Date()): OverviewTimeRange {
   const endMs = now.getTime();
   if (preset === "today") {
     const start = new Date(now);
@@ -51,53 +51,54 @@ function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new D
   return { startMs: now.getTime() - duration, endMs };
 }
 
+function sameModelSelection(left: readonly string[], right: readonly string[]) {
+  if (left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every((value) => rightSet.has(value));
+}
+
 export function HomePage() {
-  const { overview, busy, models } = useAppStore();
+  const { busy, models, dataVersion } = useAppStore();
   const [preset, setPreset] = useState<OverviewRangePreset>("month");
   const [quick, setQuick] = useState<QuickPreset | null>(null);
-  const [customRange, setCustomRange] = useState<TimeRange | null>(null);
+  const [range, setRange] = useState<OverviewTimeRange>(() => presetRange("month"));
+  const [lastDataVersion, setLastDataVersion] = useState(dataVersion);
   const [customOpen, setCustomOpen] = useState(false);
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [appliedModels, setAppliedModels] = useState<string[]>([]);
-  const [rangeOverview, setRangeOverview] = useState<Overview | null>(null);
-  const [rangeBusy, setRangeBusy] = useState(false);
-  const [refreshVersion, setRefreshVersion] = useState(0);
-  const selectedRange = preset === "custom" ? customRange : presetRange(preset);
 
-  useEffect(() => {
-    if (!selectedRange) return;
-    let active = true;
-    setRangeBusy(true);
-    void api.overview({
-      ...selectedRange,
-      modelHashes: appliedModels,
-    }).then((next) => {
-      if (active) setRangeOverview(next);
-    }).finally(() => {
-      if (active) setRangeBusy(false);
-    });
-    return () => { active = false; };
-  }, [preset, customRange, overview, refreshVersion, appliedModels]);
+  if (dataVersion !== lastDataVersion) {
+    setLastDataVersion(dataVersion);
+    if (preset !== "custom") setRange(presetRange(preset));
+  }
 
-  const filteredOverview = rangeOverview ?? overview;
-  const dailyTokenUsage = filteredOverview.token_usage_series.map((bucket) => ({
+  const { rangeOverview, calendarOverview, busy: overviewBusy } = useOverview({
+    range,
+    appliedModels,
+    refreshKey: dataVersion,
+  });
+
+  const dailyTokenUsage = useMemo(() => rangeOverview.token_usage_series.map((bucket) => ({
     bucketStartMs: bucket.bucket_start_ms,
     inputTokens: bucket.input_tokens,
     cacheReadTokens: bucket.cache_read_tokens,
     cacheWriteTokens: bucket.cache_write_tokens,
     outputTokens: bucket.output_tokens,
-  }));
-  const contribution = contributionCalendarData(filteredOverview, selectedRange?.endMs ?? Date.now());
+  })), [rangeOverview]);
+  const contribution = useMemo(
+    () => contributionCalendarData(calendarOverview),
+    [calendarOverview],
+  );
   const metrics = {
-    llmCalls: filteredOverview.metrics.llm_calls,
-    successfulCalls: filteredOverview.metrics.successful_calls,
-    failedCalls: filteredOverview.metrics.failed_calls,
-    tokenUsage: filteredOverview.metrics.token_usage,
-    promptTokens: filteredOverview.metrics.prompt_tokens,
-    cacheReadTokens: filteredOverview.metrics.cache_read_tokens,
-    cacheWriteTokens: filteredOverview.metrics.cache_write_tokens,
+    llmCalls: rangeOverview.metrics.llm_calls,
+    successfulCalls: rangeOverview.metrics.successful_calls,
+    failedCalls: rangeOverview.metrics.failed_calls,
+    tokenUsage: rangeOverview.metrics.token_usage,
+    promptTokens: rangeOverview.metrics.prompt_tokens,
+    cacheReadTokens: rangeOverview.metrics.cache_read_tokens,
+    cacheWriteTokens: rangeOverview.metrics.cache_write_tokens,
   };
   const openCustom = (open: boolean) => {
     if (open && !customStart && !customEnd) {
@@ -111,8 +112,8 @@ export function HomePage() {
     const startMs = parseTimeInput(customStart);
     const endMs = parseTimeInput(customEnd);
     if (startMs === null || endMs === null || startMs >= endMs) return;
-    setCustomRange({ startMs, endMs });
-    setAppliedModels(selectedModels);
+    setRange({ startMs, endMs });
+    setAppliedModels((current) => sameModelSelection(current, selectedModels) ? current : selectedModels);
     setQuick(null);
     setPreset("custom");
     setCustomOpen(false);
@@ -122,41 +123,40 @@ export function HomePage() {
     const start = new Date(end.getTime() - durationMs);
     setCustomStart(formatTimeInput(start));
     setCustomEnd(formatTimeInput(end));
-    setCustomRange({ startMs: start.getTime(), endMs: end.getTime() });
-    setAppliedModels(selectedModels);
+    setRange({ startMs: start.getTime(), endMs: end.getTime() });
+    setAppliedModels((current) => sameModelSelection(current, selectedModels) ? current : selectedModels);
     setQuick(durationMs === 4 * 60 * 60_000 ? "four-hours" : "twenty-four-hours");
     setPreset("custom");
     setCustomOpen(false);
   };
   const selectPreset = (value: Exclude<OverviewRangePreset, "custom">) => {
     setPreset(value);
+    setRange(presetRange(value));
     setQuick(null);
     setCustomOpen(false);
   };
-  const refresh = async () => {
-    await appStore.refresh();
-    setRefreshVersion((version) => version + 1);
+  const refresh = () => {
+    void appStore.refreshAll();
   };
-  const iconFor = (type: string) => type === "anthropic" ? claudeIcon : openAiIcon;
-  const modelOptions = models.map((model) => ({
+  const modelOptions = useMemo(() => models.map((model) => ({
     value: model.model_hash,
     label: model.display_name,
     group: modelProviderName(model),
-    icon: iconFor(model.type),
-  }));
+    icon: model.type === "anthropic" ? claudeIcon : openAiIcon,
+  })), [models]);
   const sections: VirtualPageSection[] = [
     {
       key: "daily-token-usage",
       estimatedHeight: 240,
       content: <DailyTokenUsageChart
         data={dailyTokenUsage}
-        granularity={filteredOverview.token_usage_granularity}
+        granularity={rangeOverview.token_usage_granularity}
       />,
     },
     {
       key: "metrics",
       estimatedHeight: 130,
-      content: <HomeMetrics data={metrics} refreshVersion={refreshVersion} />,
+      content: <HomeMetrics data={metrics} refreshVersion={dataVersion} />,
     },
 
     {
@@ -175,7 +175,7 @@ export function HomePage() {
       customEnd={customEnd}
       modelOptions={modelOptions}
       selectedModels={selectedModels}
-      busy={busy || rangeBusy}
+      busy={busy || overviewBusy}
       onSelect={selectPreset}
       onQuickSelect={selectQuick}
       onCustomOpenChange={openCustom}
@@ -183,7 +183,7 @@ export function HomePage() {
       onCustomEndChange={setCustomEnd}
       onSelectedModelsChange={setSelectedModels}
       onCustomApply={applyCustom}
-      onRefresh={() => void refresh()}
+      onRefresh={refresh}
     /></PageActions>
     <PageContent title={t("概览")} sections={sections} />
   </>;

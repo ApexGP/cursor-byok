@@ -15,6 +15,7 @@ import { SettingsPage } from "./features/settings/SettingsPage";
 import { diagnosticsStore } from "./shared/diagnostics/store";
 import { useAppStore } from "./shared/store/appStore";
 import { updateStore } from "./shared/store/updateStore";
+import { errorMessage } from "./shared/utils/error";
 
 const AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
 
@@ -34,7 +35,7 @@ export function App() {
     const onRejection = (event: PromiseRejectionEvent) => {
       const reason = event.reason;
       report(
-        reason instanceof Error ? reason.message : String(reason),
+        errorMessage(reason),
         reason instanceof Error ? reason.stack : undefined,
       );
     };

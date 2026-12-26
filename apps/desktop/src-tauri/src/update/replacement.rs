@@ -1,26 +1,39 @@
 use std::{
-    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
+};
+
+#[cfg(windows)]
+use std::{
+    ffi::{OsStr, OsString},
     process::{Child, Command, ExitCode},
     thread,
     time::{Duration, Instant},
 };
 
-const APPLY_ARG: &str = "--apply-portable-update";
-const TARGET_ARG: &str = "--update-target";
-const PID_ARG: &str = "--update-wait-pid";
-const HANDSHAKE_ARG: &str = "--update-handshake";
-pub(super) const READY_ARG: &str = "--portable-update-ready";
+#[cfg(windows)]
+pub(super) const APPLY_ARG: &str = "--apply-portable-update";
+#[cfg(windows)]
+pub(super) const TARGET_ARG: &str = "--update-target";
+#[cfg(windows)]
+pub(super) const PID_ARG: &str = "--update-wait-pid";
+#[cfg(windows)]
+pub(super) const HANDSHAKE_ARG: &str = "--update-handshake";
+#[cfg(windows)]
+const READY_ARG: &str = "--portable-update-ready";
+#[cfg(windows)]
 const PROCESS_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(windows)]
 const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(windows)]
 pub(super) struct ReplacementRequest {
     target: PathBuf,
     pid: u32,
     handshake: PathBuf,
 }
 
+#[cfg(windows)]
 pub(super) fn request_from_args() -> Result<Option<ReplacementRequest>, String> {
     let args = std::env::args_os().collect::<Vec<_>>();
     if !args.iter().any(|arg| arg == APPLY_ARG) {
@@ -46,11 +59,13 @@ pub(super) fn request_from_args() -> Result<Option<ReplacementRequest>, String> 
     }))
 }
 
+#[cfg(windows)]
 pub(super) fn ready_marker_from_args() -> Option<PathBuf> {
     let args = std::env::args_os().collect::<Vec<_>>();
     argument_value(&args, READY_ARG).map(PathBuf::from)
 }
 
+#[cfg(windows)]
 fn argument_value<'a>(args: &'a [OsString], name: &str) -> Option<&'a OsStr> {
     args.iter()
         .position(|arg| arg == name)
@@ -58,6 +73,7 @@ fn argument_value<'a>(args: &'a [OsString], name: &str) -> Option<&'a OsStr> {
         .map(OsString::as_os_str)
 }
 
+#[cfg(windows)]
 fn validate_target(target: &Path) -> io::Result<()> {
     if !target.is_absolute() || !target.is_file() {
         return Err(io::Error::new(
@@ -78,6 +94,7 @@ fn validate_target(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub(super) fn run(request: ReplacementRequest) -> ExitCode {
     match run_inner(request) {
         Ok(()) => ExitCode::SUCCESS,
@@ -88,6 +105,7 @@ pub(super) fn run(request: ReplacementRequest) -> ExitCode {
     }
 }
 
+#[cfg(windows)]
 fn run_inner(request: ReplacementRequest) -> io::Result<()> {
     wait_for_process(request.pid, PROCESS_WAIT_TIMEOUT, &request.handshake)?;
     remove_file_if_exists(&request.handshake)?;
@@ -129,6 +147,7 @@ fn run_inner(request: ReplacementRequest) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn relaunch(target: &Path) {
     if target.is_file() {
         let _ = Command::new(target).spawn();
@@ -188,6 +207,7 @@ fn restore_backup(target: &Path, backup: &Path) -> io::Result<()> {
     fs::rename(backup, target)
 }
 
+#[cfg(windows)]
 fn wait_until_ready(child: &mut Child, marker: &Path, timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {

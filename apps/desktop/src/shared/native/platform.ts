@@ -1,4 +1,10 @@
+import { isTauri } from "@tauri-apps/api/core";
+
 export type DesktopPlatform = "macos" | "windows" | "linux";
+
+export function isNativeDesktop(): boolean {
+  return isTauri();
+}
 
 export function desktopPlatform(): DesktopPlatform {
   const configured = document.documentElement.dataset.platform;

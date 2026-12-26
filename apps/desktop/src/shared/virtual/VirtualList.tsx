@@ -1,4 +1,4 @@
-import { useCallback, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useRef, type CSSProperties, type ReactNode } from "react";
 import { VirtualList as VirtualListEngine } from "./VirtualListEngine";
 import type { VirtualListApi } from "./virtualTypes";
 
@@ -33,10 +33,18 @@ export function VirtualList<TItem>({
   scrollbarInsetTop,
   onReady,
 }: VirtualListProps<TItem>) {
+  const itemKeyRef = useRef(itemKey);
+  itemKeyRef.current = itemKey;
+  const staticItemKey = typeof itemKey === "function" ? null : itemKey;
+
   const getKey = useCallback((item: TItem, index: number) => {
-    const key = typeof itemKey === "function" ? itemKey(item, index) : item[itemKey];
+    if (staticItemKey !== null) {
+      return String(item[staticItemKey]);
+    }
+    const resolver = itemKeyRef.current;
+    const key = typeof resolver === "function" ? resolver(item, index) : item[resolver];
     return String(key);
-  }, [itemKey]);
+  }, [staticItemKey]);
 
   const estimateSize = useCallback(() => estimatedItemHeight, [estimatedItemHeight]);
 

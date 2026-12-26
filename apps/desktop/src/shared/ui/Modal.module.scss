@@ -1,8 +1,9 @@
 @use "../../styles/typography" as type;
+@use "../../styles/zindex" as z;
 
 .mask {
   position: fixed;
-  z-index: 13000;
+  z-index: z.$z-modal;
   inset: 0;
   display: grid;
   place-items: center;

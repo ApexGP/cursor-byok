@@ -9,7 +9,6 @@ import controls from "../shared/ui/Controls.module.scss";
 import { Icon } from "../shared/ui/Icon";
 import { TooltipTrigger } from "../shared/ui/TooltipTrigger";
 import { flatColorAreaChartIcon, flatColorSalesPerformanceIcon, flatColorSettingsIcon, refreshIcon } from "../shared/ui/icons";
-import { VirtualList } from "../shared/virtual/VirtualList";
 import { appStore, useAppStore } from "../shared/store/appStore";
 import { useUpdateStore } from "../shared/store/updateStore";
 import styles from "./AppLayout.module.scss";
@@ -39,38 +38,32 @@ export function AppLayout() {
   return <PageLayout className={styles.root}>
     <Card as="aside" className={styles.menuCard}>
       <nav className={styles.navigation} aria-label={t("主菜单")}>
-        <VirtualList
-          items={menuItems}
-          itemKey={(item) => item.kind === "group" ? `group-${item.label}` : item.path}
-          estimatedItemHeight={36}
-          itemGap={3}
-          className={`${styles.navigationList} scroll-shadow-bottom`}
-        >
-          {(item) => item.kind === "group"
-          ? <div className={styles.navigationGroup} key={`group-${item.label}`}>{item.label}</div>
-          : <div className={styles.navigationRow} key={item.path}>
-            <NavLink to={item.path} end={item.path === "/"}>
-              {typeof item.icon === "string"
-                ? <Icon src={item.icon} size="1.3em" />
-                : <Icon icon={item.icon} size="1.3em" />}
-              <span>{item.label}</span>
-              {item.path === "/harness/cursor" && cursorHarness && <span
-                className={styles.menuStatusTag}
-                data-taken={cursorHarness.settings_applied || undefined}
-              >
-                {cursorHarness.settings_applied ? t("已接管") : t("未接管")}
-              </span>}
-              {item.path === "/settings" && availableVersion && <span className={styles.menuIndicatorDot} aria-hidden="true" />}
-            </NavLink>
-          </div>}
-        </VirtualList>
+        <div className={`${styles.navigationList} scroll-shadow-bottom`}>
+          {menuItems.map((item) => item.kind === "group"
+            ? <div className={styles.navigationGroup} key={`group-${item.label}`}>{item.label}</div>
+            : <div className={styles.navigationRow} key={item.path}>
+              <NavLink to={item.path} end={item.path === "/"}>
+                {typeof item.icon === "string"
+                  ? <Icon src={item.icon} size="1.3em" />
+                  : <Icon icon={item.icon} size="1.3em" />}
+                <span>{item.label}</span>
+                {item.path === "/harness/cursor" && cursorHarness && <span
+                  className={styles.menuStatusTag}
+                  data-taken={cursorHarness.settings_applied || undefined}
+                >
+                  {cursorHarness.settings_applied ? t("已接管") : t("未接管")}
+                </span>}
+                {item.path === "/settings" && availableVersion && <span className={styles.menuIndicatorDot} aria-hidden="true" />}
+              </NavLink>
+            </div>)}
+        </div>
       </nav>
     </Card>
     <main className={styles.content}>
       <div className={styles.actionRegion}>
         <Card className={styles.actions}>
           <div ref={setLeftActionTarget} className={styles.pageActions} />
-          {location.pathname !== "/" && <TooltipTrigger label={t("刷新")}><button className={controls.iconButton} aria-label={t("刷新")} disabled={busy} onClick={() => void appStore.refresh()}>
+          {location.pathname !== "/" && <TooltipTrigger label={t("刷新")}><button className={controls.iconButton} aria-label={t("刷新")} disabled={busy} onClick={() => void appStore.refreshAll()}>
             <Icon className={busy ? controls.spin : ""} icon={refreshIcon} size="1.1em" />
           </button></TooltipTrigger>}
           <div ref={setRightActionTarget} className={styles.pageActions} />

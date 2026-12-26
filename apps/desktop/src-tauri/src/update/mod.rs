@@ -1,17 +1,13 @@
 use std::process::ExitCode;
 
-#[cfg(target_os = "windows")]
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
-    process::Command,
-};
 #[cfg(any(target_os = "windows", test))]
 use std::{
+    fs,
     io::{Cursor, Read},
     path::Path,
 };
+#[cfg(target_os = "windows")]
+use std::{fs::OpenOptions, io::Write, path::PathBuf, process::Command};
 
 use serde::Serialize;
 use tauri::AppHandle;
@@ -19,14 +15,16 @@ use tauri::AppHandle;
 #[cfg(target_os = "windows")]
 use tauri_plugin_updater::UpdaterExt;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod replacement;
 
 #[cfg(target_os = "windows")]
-const PORTABLE_UPDATE_ENDPOINT: &str =
+const DEFAULT_PORTABLE_UPDATE_ENDPOINT: &str =
     "https://github.com/ApexGP/cursor-byok/releases/latest/download/portable-latest.json";
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_PAYLOAD_NAME: &str = "cursor-byok-desktop.exe";
+#[cfg(any(target_os = "windows", test))]
+const STAGING_DIR_PREFIX: &str = "cursor-byok-portable-update-";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +56,51 @@ pub(crate) fn signal_ready_if_requested() -> std::io::Result<()> {
         fs::write(path, b"ready")?;
     }
     Ok(())
+}
+
+pub(crate) fn cleanup_stale_staging_dirs() {
+    #[cfg(target_os = "windows")]
+    {
+        let active_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        cleanup_stale_staging_dirs_in(&std::env::temp_dir(), active_dir.as_deref());
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn cleanup_stale_staging_dirs_in(base_dir: &Path, active_dir: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    let canonical_active =
+        active_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(STAGING_DIR_PREFIX) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let is_active = canonical_active.as_deref().is_some_and(|active| {
+            path == active
+                || fs::canonicalize(&path)
+                    .map(|canonical| canonical == active)
+                    .unwrap_or(false)
+        });
+        if is_active {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
 }
 
 #[tauri::command]
@@ -106,23 +149,24 @@ pub(crate) async fn install_portable_update(
             .map_err(|error| format!("failed to download or verify the update: {error}"))?;
         let payload = extract_windows_payload(&bytes)
             .map_err(|error| format!("invalid Windows update archive: {error}"))?;
-        let staged = stage_payload(&target, &payload)
+        let (staging_dir, staged) = stage_payload(&target, &payload)
             .map_err(|error| format!("failed to stage the update: {error}"))?;
 
         let handshake = staged.with_extension("started");
         let _ = fs::remove_file(&handshake);
         let mut replacement = Command::new(&staged)
-            .arg("--apply-portable-update")
-            .arg("--update-target")
+            .arg(replacement::APPLY_ARG)
+            .arg(replacement::TARGET_ARG)
             .arg(&target)
-            .arg("--update-wait-pid")
+            .arg(replacement::PID_ARG)
             .arg(std::process::id().to_string())
-            .arg("--update-handshake")
+            .arg(replacement::HANDSHAKE_ARG)
             .arg(&handshake)
             .spawn()
             .map_err(|error| format!("failed to start the update replacement process: {error}"))?;
         wait_for_replacement_start(&mut replacement, &handshake).await?;
 
+        let _ = staging_dir.keep();
         app.exit(0);
         Ok(())
     }
@@ -133,11 +177,38 @@ pub(crate) async fn install_portable_update(
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn portable_endpoint_from_manifest_url(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    let prefix = parsed.path().strip_suffix("/latest.json")?;
+    let portable_path = format!("{prefix}/portable-latest.json");
+    parsed.set_path(&portable_path);
+    Some(parsed.into())
+}
+
+#[cfg(target_os = "windows")]
+fn portable_update_endpoint(app: &AppHandle) -> Result<url::Url, String> {
+    let configured = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|updater| updater.get("endpoints"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|endpoints| endpoints.first())
+        .and_then(serde_json::Value::as_str)
+        .and_then(portable_endpoint_from_manifest_url);
+    let endpoint = configured
+        .as_deref()
+        .unwrap_or(DEFAULT_PORTABLE_UPDATE_ENDPOINT);
+    endpoint
+        .parse()
+        .map_err(|error| format!("invalid portable update endpoint: {error}"))
+}
+
 #[cfg(target_os = "windows")]
 async fn portable_update(app: &AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
-    let endpoint = PORTABLE_UPDATE_ENDPOINT
-        .parse()
-        .map_err(|error| format!("invalid portable update endpoint: {error}"))?;
+    let endpoint = portable_update_endpoint(app)?;
     let updater = app
         .updater_builder()
         .endpoints(vec![endpoint])
@@ -235,17 +306,16 @@ fn extract_windows_payload(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn stage_payload(target: &Path, payload: &[u8]) -> std::io::Result<PathBuf> {
+fn stage_payload(target: &Path, payload: &[u8]) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
     let directory = tempfile::Builder::new()
-        .prefix("cursor-byok-portable-update-")
+        .prefix(STAGING_DIR_PREFIX)
         .tempdir()?;
     let name = target
         .file_name()
         .ok_or_else(|| std::io::Error::other("application executable has no file name"))?;
     let path = directory.path().join(name);
     fs::write(&path, payload)?;
-    let _ = directory.keep();
-    Ok(path)
+    Ok((directory, path))
 }
 
 #[cfg(test)]
@@ -278,5 +348,57 @@ mod tests {
         assert!(extract_windows_payload(&wrong_name).is_err());
         let wrong_content = update_zip(WINDOWS_PAYLOAD_NAME, b"not an executable");
         assert!(extract_windows_payload(&wrong_content).is_err());
+    }
+
+    #[test]
+    fn derives_portable_endpoint_from_manifest_url() {
+        assert_eq!(
+            portable_endpoint_from_manifest_url(
+                "https://github.com/ApexGP/cursor-byok/releases/latest/download/latest.json"
+            )
+            .as_deref(),
+            Some(
+                "https://github.com/ApexGP/cursor-byok/releases/latest/download/portable-latest.json"
+            )
+        );
+        assert_eq!(
+            portable_endpoint_from_manifest_url(
+                "https://example.com/releases/latest.json?channel=stable"
+            )
+            .as_deref(),
+            Some("https://example.com/releases/portable-latest.json?channel=stable")
+        );
+        assert_eq!(
+            portable_endpoint_from_manifest_url("https://example.com/portable-latest.json"),
+            None
+        );
+        assert_eq!(
+            portable_endpoint_from_manifest_url("https://example.com/custom.json"),
+            None
+        );
+        assert_eq!(portable_endpoint_from_manifest_url("not a url"), None);
+    }
+
+    #[test]
+    fn cleanup_removes_stale_staging_dirs_and_preserves_active_and_unrelated_entries() {
+        let base = tempfile::tempdir().unwrap();
+        let active = base.path().join(format!("{STAGING_DIR_PREFIX}active"));
+        let stale = base.path().join(format!("{STAGING_DIR_PREFIX}stale"));
+        let unrelated_dir = base.path().join("other-temp-dir");
+        let prefixed_file = base.path().join(format!("{STAGING_DIR_PREFIX}file.tmp"));
+
+        fs::create_dir(&active).unwrap();
+        fs::write(active.join(WINDOWS_PAYLOAD_NAME), b"active").unwrap();
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join(WINDOWS_PAYLOAD_NAME), b"stale").unwrap();
+        fs::create_dir(&unrelated_dir).unwrap();
+        fs::write(&prefixed_file, b"keep").unwrap();
+
+        cleanup_stale_staging_dirs_in(base.path(), Some(&active));
+
+        assert!(active.is_dir());
+        assert!(!stale.exists());
+        assert!(unrelated_dir.is_dir());
+        assert!(prefixed_file.is_file());
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, type CallDetail } from "../../shared/api";
+import { errorMessage } from "../../shared/utils/error";
 import { CallDetails } from "./CallDetails";
 import { TitledCard } from "../../shared/ui/TitledCard";
 import styles from "./CallDetailsPage.module.scss";
@@ -18,7 +19,7 @@ export function CallDetailsPage() {
     void api.call(callId).then((value) => {
       if (!cancelled) setDetail(value);
     }).catch((cause) => {
-      if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause));
+      if (!cancelled) setError(errorMessage(cause));
     });
     return () => {
       cancelled = true;

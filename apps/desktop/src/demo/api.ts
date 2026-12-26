@@ -1,11 +1,16 @@
+import type { CommitPromptLocale } from "../i18n/runtime";
 import type {
   CallDetail,
+  CommitSettings,
+  CommitSettingsView,
   CursorHarnessStatus,
+  DesktopSettings,
   LlmCall,
   Model,
   Overview,
   OverviewTokenUsageBucket,
   ProxySettings,
+  ProxySettingsInput,
   StatisticsStorage,
   TabSettings,
   TokenPricingSettings,
@@ -101,6 +106,12 @@ let proxySettings: ProxySettings = {
   has_password: false,
 };
 let tabSettings: TabSettings = { mode: "public", address: "" };
+let desktopSettings: DesktopSettings = { silent_start: false, show_dock_icon: true };
+let commitSettings: CommitSettings = { model_id: "", prompt: "", prompt_locale: "zh-CN" };
+const DEFAULT_COMMIT_PROMPTS: Record<CommitPromptLocale, string> = {
+  "zh-CN": "根据提供的 git diff 生成简洁准确的简体中文提交信息，仅输出提交信息正文。",
+  "en-US": "Generate a concise, accurate Git commit message for the provided diff and output only the commit message.",
+};
 let storage: StatisticsStorage = { call_count: calls.length, trace_count: calls.length };
 let defaultModelId: string | null = models[0]?.model_hash ?? null;
 
@@ -215,9 +226,19 @@ export function installDemoApi() {
       return json(storage);
     }
     if (path === "/settings/proxy" && method === "GET") return json(proxySettings);
-    if (path === "/settings/proxy") {
-      const next = body as Partial<ProxySettings>;
-      proxySettings = { ...proxySettings, ...next, has_password: Boolean(next.has_password) };
+    if (path === "/settings/proxy" && method === "PUT") {
+      const next = (body ?? {}) as Partial<ProxySettingsInput>;
+      const authEnabled = typeof next.auth_enabled === "boolean" ? next.auth_enabled : proxySettings.auth_enabled;
+      const hasPassword = authEnabled
+        ? (typeof next.password === "string" && next.password.length > 0 ? true : proxySettings.has_password)
+        : false;
+      proxySettings = {
+        mode: next.mode ?? proxySettings.mode,
+        address: typeof next.address === "string" ? next.address.trim() : proxySettings.address,
+        auth_enabled: authEnabled,
+        username: typeof next.username === "string" ? next.username.trim() : proxySettings.username,
+        has_password: hasPassword,
+      };
       return json(proxySettings);
     }
     if (path === "/settings/tab" && method === "GET") return json(tabSettings);
@@ -225,9 +246,28 @@ export function installDemoApi() {
       tabSettings = body as TabSettings;
       return json(tabSettings);
     }
-    if (path === "/settings/desktop" && method === "GET") return json({ silent_start: false, show_dock_icon: true });
-    if (path === "/settings/desktop") return json(body);
-    if (path.endsWith("/dismissals")) return empty();
+    if (path === "/settings/desktop" && method === "GET") return json(desktopSettings);
+    if (path === "/settings/desktop" && method === "PUT") {
+      const next = (body ?? {}) as Partial<DesktopSettings>;
+      desktopSettings = {
+        silent_start: typeof next.silent_start === "boolean" ? next.silent_start : desktopSettings.silent_start,
+        show_dock_icon: typeof next.show_dock_icon === "boolean" ? next.show_dock_icon : desktopSettings.show_dock_icon,
+      };
+      return json(desktopSettings);
+    }
+    if (path === "/settings/commit" && method === "GET") {
+      const defaultLocale = resolveCommitPromptLocale(readHeader(input, init, "accept-language"));
+      return json(commitSettingsView(commitSettings, defaultLocale));
+    }
+    if (path === "/settings/commit" && method === "PUT") {
+      const next = (body ?? {}) as Partial<CommitSettings>;
+      commitSettings = {
+        model_id: typeof next.model_id === "string" ? next.model_id.trim() : commitSettings.model_id,
+        prompt: typeof next.prompt === "string" ? next.prompt : commitSettings.prompt,
+        prompt_locale: resolveCommitPromptLocale(next.prompt_locale ?? commitSettings.prompt_locale),
+      };
+      return json(commitSettingsView(commitSettings, commitSettings.prompt_locale));
+    }
 
     return json({ message: `Unhandled demo endpoint: ${method} ${path}` }, 404);
   };
@@ -332,6 +372,25 @@ function createCallDetail(id: string): CallDetail {
       { seq: 2, received_offset_ms: 512, data: "event: response.output_text.delta", byte_count: 256 },
     ],
     cursor_trace: null,
+  };
+}
+
+function resolveCommitPromptLocale(value: string | null | undefined): CommitPromptLocale {
+  return value?.toLowerCase() === "zh-cn" ? "zh-CN" : "en-US";
+}
+
+function readHeader(input: RequestInfo | URL, init: RequestInit | undefined, name: string): string | null {
+  if (init?.headers) {
+    const value = new Headers(init.headers).get(name);
+    if (value !== null) return value;
+  }
+  return input instanceof Request ? input.headers.get(name) : null;
+}
+
+function commitSettingsView(settings: CommitSettings, defaultLocale: CommitPromptLocale): CommitSettingsView {
+  return {
+    ...settings,
+    default_prompt: DEFAULT_COMMIT_PROMPTS[defaultLocale],
   };
 }
 

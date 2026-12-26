@@ -1,8 +1,9 @@
 @use "../../styles/typography" as type;
+@use "../../styles/zindex" as z;
 
 .root {
   position: fixed;
-  z-index: 11900;
+  z-index: z.$z-diagnostics-button;
   right: 16px;
   bottom: 16px;
   display: flex;

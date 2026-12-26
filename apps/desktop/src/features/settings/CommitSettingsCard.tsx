@@ -10,15 +10,13 @@ import { claudeIcon, openAiIcon } from "../../shared/ui/icons";
 import { TitledCard } from "../../shared/ui/TitledCard";
 import { useMessage } from "../../shared/ui/message";
 import controls from "../../shared/ui/Controls.module.scss";
+import { errorMessage } from "../../shared/utils/error";
 import { modelProviderName } from "../../shared/utils/modelProvider";
+import cardStyles from "./SettingsCard.module.scss";
 import styles from "./CommitSettingsCard.module.scss";
 
-function errorText(cause: unknown) {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
 export function CommitSettingsCard() {
-  const { models } = useAppStore();
+  const { models, dataVersion } = useAppStore();
   const { locale } = useI18n();
   const message = useMessage();
   const [view, setView] = useState<CommitSettingsView | null>(null);
@@ -31,29 +29,17 @@ export function CommitSettingsCard() {
 
   useEffect(() => {
     let active = true;
-    void (async () => {
-      try {
-        let loaded = await api.commitSettings(locale);
-        const promptLocale = commitPromptLocale(locale);
-        if (!loaded.prompt.trim() && loaded.prompt_locale !== promptLocale) {
-          loaded = await api.setCommitSettings({
-            model_id: loaded.model_id,
-            prompt: "",
-            prompt_locale: promptLocale,
-          });
-        }
-        if (active) {
-          setView(loaded);
-          setModelDraft(loaded.model_id);
-        }
-      } catch (cause) {
-        if (active) message(errorText(cause));
-      }
-    })();
+    void api.commitSettings(locale)
+      .then((loaded) => { if (active) setView(loaded); })
+      .catch((cause) => { if (active) message(errorMessage(cause)); });
     return () => {
       active = false;
     };
-  }, [locale, message]);
+  }, [locale, dataVersion, message]);
+
+  useEffect(() => {
+    if (view && !editing) setModelDraft(view.model_id);
+  }, [view, editing]);
 
   const modelOptions = useMemo(() => {
     const options: ModelSelectOption[] = [{ value: "", label: t("直连"), group: "Cursor" }];
@@ -111,7 +97,7 @@ export function CommitSettingsCard() {
         setEditing(false);
       }
     } catch (cause) {
-      message(errorText(cause));
+      message(errorMessage(cause));
     } finally {
       setSavingModel(false);
     }
@@ -132,7 +118,7 @@ export function CommitSettingsCard() {
       setPromptOpen(false);
       message(t("提示词设置已保存"));
     } catch (cause) {
-      message(errorText(cause));
+      message(errorMessage(cause));
     } finally {
       setSavingPrompt(false);
     }
@@ -147,18 +133,18 @@ export function CommitSettingsCard() {
     ?? view?.model_id
     ?? t("加载中…");
   const action = editing ? (
-    <div className={styles.actionGroup}>
+    <div className={cardStyles.actionGroup}>
       <Button size="small" disabled={savingModel} onClick={cancelModelEdit}>{t("取消")}</Button>
       <Button variant="primary" size="small" disabled={savingModel} onClick={() => void saveModel()}>
         {savingModel ? t("保存中…") : t("保存")}
       </Button>
     </div>
   ) : (
-    <div className={styles.actionGroup}>
-      <button type="button" className={styles.textButton} disabled={!view} onClick={openPrompt}>
+    <div className={cardStyles.actionGroup}>
+      <button type="button" className={cardStyles.headerAction} disabled={!view} onClick={openPrompt}>
         {t("提示词设置")}
       </button>
-      <button type="button" className={styles.textButton} disabled={!view} onClick={editModel}>
+      <button type="button" className={cardStyles.headerAction} disabled={!view} onClick={editModel}>
         {t("编辑")}
       </button>
     </div>
@@ -167,12 +153,12 @@ export function CommitSettingsCard() {
   return (
     <>
       <TitledCard title={t("Commit 提交代码模型设置")} action={action}>
-        <div className={styles.content}>
-          <div className={styles.row}>
-            <div className={styles.details}>
+        <div className={cardStyles.content}>
+          <div className={cardStyles.row}>
+            <div className={cardStyles.description}>
               <strong>{t("生成模型")}</strong>
             </div>
-            {editing ? <div className={styles.select}>
+            {editing ? <div className={cardStyles.control}>
               <ModelSelect
                 mode="single"
                 value={modelDraft}
@@ -181,7 +167,7 @@ export function CommitSettingsCard() {
                 label={t("生成模型")}
                 onChange={setModelDraft}
               />
-            </div> : <span className={styles.value}>{selectedModelLabel}</span>}
+            </div> : <span className={cardStyles.value}>{selectedModelLabel}</span>}
           </div>
         </div>
       </TitledCard>

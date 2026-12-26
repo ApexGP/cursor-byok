@@ -15,6 +15,8 @@ import { Button } from "../../shared/ui/Button";
 import { Switch } from "../../shared/ui/Switch";
 import { TitledCard } from "../../shared/ui/TitledCard";
 import { useMessage } from "../../shared/ui/message";
+import { errorMessage } from "../../shared/utils/error";
+import cardStyles from "./SettingsCard.module.scss";
 import styles from "./AppLifecycleSettingsCard.module.scss";
 
 export function AppLifecycleSettingsCard() {
@@ -36,7 +38,7 @@ export function AppLifecycleSettingsCard() {
     if (native) {
       void readAutostart()
         .then((enabled) => { if (!disposed) setAutostart(enabled); })
-        .catch((cause) => message(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause) => message(errorMessage(cause)))
         .finally(() => { if (!disposed) setLoadingAutostart(false); });
       void readDesktopSettings()
         .then((settings) => {
@@ -60,7 +62,7 @@ export function AppLifecycleSettingsCard() {
       setAutostart(await readAutostart());
       message(enabled ? t("已开启开机启动") : t("已关闭开机启动"));
     } catch (cause) {
-      message(cause instanceof Error ? cause.message : String(cause));
+      message(errorMessage(cause));
     } finally {
       setLoadingAutostart(false);
     }
@@ -73,7 +75,7 @@ export function AppLifecycleSettingsCard() {
       setSilentStart(enabled);
       message(enabled ? t("已开启静默启动") : t("已关闭静默启动"));
     } catch (cause) {
-      message(cause instanceof Error ? cause.message : String(cause));
+      message(errorMessage(cause));
     } finally {
       setLoadingDesktopSettings(false);
     }
@@ -86,7 +88,7 @@ export function AppLifecycleSettingsCard() {
       setDockIconVisible(visible);
       message(visible ? t("已显示 Dock 栏图标") : t("已隐藏 Dock 栏图标"));
     } catch (cause) {
-      message(cause instanceof Error ? cause.message : String(cause));
+      message(errorMessage(cause));
     } finally {
       setLoadingDesktopSettings(false);
     }
@@ -97,7 +99,7 @@ export function AppLifecycleSettingsCard() {
       setRestarting(true);
       await restartApp();
     } catch (cause) {
-      message(cause instanceof Error ? cause.message : String(cause));
+      message(errorMessage(cause));
       setRestarting(false);
     }
   };
@@ -107,8 +109,7 @@ export function AppLifecycleSettingsCard() {
       const nextVersion = await updateStore.check();
       message(nextVersion ? t("发现新版本 {version}", { version: nextVersion }) : t("当前已是最新版本"));
     } catch (cause) {
-      const error = cause instanceof Error ? cause.message : String(cause);
-      message(t("检查更新失败：{error}", { error }));
+      message(t("检查更新失败：{error}", { error: errorMessage(cause) }));
     }
   };
 
@@ -116,14 +117,15 @@ export function AppLifecycleSettingsCard() {
     try {
       await updateStore.install();
     } catch (cause) {
-      const error = cause instanceof Error ? cause.message : String(cause);
-      message(t("安装更新失败：{error}", { error }));
+      message(t("安装更新失败：{error}", { error: errorMessage(cause) }));
     }
   };
 
+  const rowClassName = `${cardStyles.settingRow} ${styles.dividedRow}`;
+
   return <TitledCard title={t("应用设置")}>
-    <div className={styles.row}>
-      <div>
+    <div className={rowClassName}>
+      <div className={cardStyles.description}>
         <strong>{t("开机启动")}</strong>
         <small>{t("登录系统后自动启动 Cursor BYOK。")}</small>
       </div>
@@ -134,8 +136,8 @@ export function AppLifecycleSettingsCard() {
         onChange={(enabled) => void toggleAutostart(enabled)}
       />
     </div>
-    {autostart && <div className={styles.row}>
-      <div>
+    {autostart && <div className={rowClassName}>
+      <div className={cardStyles.description}>
         <strong>{t("静默启动")}</strong>
         <small>{t("开机启动时不显示主窗口，仅保留系统托盘图标。")}</small>
       </div>
@@ -146,8 +148,8 @@ export function AppLifecycleSettingsCard() {
         onChange={(enabled) => void toggleSilentStart(enabled)}
       />
     </div>}
-    {dockVisibilitySetting && <div className={styles.row}>
-      <div>
+    {dockVisibilitySetting && <div className={rowClassName}>
+      <div className={cardStyles.description}>
         <strong>{t("在 Dock 栏显示")}</strong>
         <small>{t("关闭后隐藏 Dock 栏图标，仍可通过菜单栏图标打开应用。")}</small>
       </div>
@@ -158,8 +160,8 @@ export function AppLifecycleSettingsCard() {
         onChange={(visible) => void toggleDockIcon(visible)}
       />
     </div>}
-    <div className={styles.row}>
-      <div>
+    <div className={rowClassName}>
+      <div className={cardStyles.description}>
         <strong>{t("重启应用")}</strong>
         <small>{t("修改端口或配置后重启生效。")}</small>
       </div>
@@ -167,8 +169,8 @@ export function AppLifecycleSettingsCard() {
         {t("重启应用")}
       </Button>
     </div>
-    <div className={styles.row}>
-      <div>
+    <div className={rowClassName}>
+      <div className={cardStyles.description}>
         <strong>{t("软件更新")}</strong>
         <small>{availableVersion
           ? t("版本 {version} 可以安装", { version: availableVersion })

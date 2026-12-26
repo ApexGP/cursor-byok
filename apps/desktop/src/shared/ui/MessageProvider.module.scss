@@ -1,8 +1,9 @@
 @use "../../styles/typography" as type;
+@use "../../styles/zindex" as z;
 
 .region {
   position: fixed;
-  z-index: 16000;
+  z-index: z.$z-toast;
   top: calc(48px + env(safe-area-inset-top));
   right: 0;
   left: 0;

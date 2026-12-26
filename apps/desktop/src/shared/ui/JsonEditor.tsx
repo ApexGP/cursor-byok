@@ -16,6 +16,7 @@ function loadMonaco() {
     monacoPromise = Promise.all([
       import("monaco-editor/editor/editor.api"),
       import("monaco-editor/language/json/monaco.contribution"),
+      import("../../../node_modules/monaco-editor/min/vs/editor/editor.main.css"),
     ]).then(([monaco]) => monaco);
   }
   return monacoPromise;

@@ -164,18 +164,30 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
       }),
     [estimateSize, getKey, itemGap, items]
   )
-  const rangeMapRef = useRef(
-    new RangeMap(itemSnapshot.map((item) => item.estimatedSize))
+  const itemSignature = useMemo(
+    () =>
+      itemSnapshot
+        .map((item) => `${item.key}:${item.estimatedSize}`)
+        .join("\0"),
+    [itemSnapshot]
   )
-  const itemSignature = itemSnapshot
-    .map((item) => `${item.key}:${item.estimatedSize}`)
-    .join("\0")
-  const itemSignatureRef = useRef(itemSignature)
-  const shouldResetScrollRef = useRef(false)
+  const [rangeState, setRangeState] = useState(() => ({
+    signature: itemSignature,
+    rangeMap: new RangeMap(itemSnapshot.map((item) => item.estimatedSize)),
+  }))
+  let rangeMap = rangeState.rangeMap
+  if (rangeState.signature !== itemSignature) {
+    rangeMap = new RangeMap(itemSnapshot.map((item) => item.estimatedSize))
+    setRangeState({ signature: itemSignature, rangeMap })
+  }
+
+  const rangeMapRef = useRef(rangeMap)
+  const committedSignatureRef = useRef<string | null>(null)
   const scrollApiRef = useRef<ScrollAreaApi | null>(null)
-  const scrollStateRef = useRef<ScrollAreaState | null>(null)
   const contentElementRef = useRef<HTMLDivElement | null>(null)
   const spacerRef = useRef<HTMLDivElement | null>(null)
+  const onReadyRef = useRef(onReady)
+  const onRangeChangeRef = useRef(onRangeChange)
   const [contentInsets, setContentInsets] = useState<ContentInsets>({
     top: 0,
     bottom: 0,
@@ -184,13 +196,14 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
   const [initialRenderReady, setInitialRenderReady] = useState(
     () => !deferInitialRender
   )
-  const [scrollState, setScrollState] = useState<ScrollAreaState>({
+  const [scrollState, setScrollState] = useState<ScrollAreaState>(() => ({
     scrollTop: 0,
     viewportHeight: 0,
-    scrollHeight: rangeMapRef.current.totalSize,
+    scrollHeight: rangeMap.totalSize,
     isScrollable: false,
     isScrolling: false,
-  })
+  }))
+  const scrollStateRef = useRef<ScrollAreaState>(scrollState)
   const [, forceUpdate] = useState(0)
 
   const readContentInsets = useCallback(() => {
@@ -229,9 +242,17 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
 
   const contentInsetTop = contentInsets.top
 
-  if (!scrollStateRef.current) {
-    scrollStateRef.current = scrollState
-  }
+  useLayoutEffect(() => {
+    rangeMapRef.current = rangeMap
+  }, [rangeMap])
+
+  useLayoutEffect(() => {
+    onReadyRef.current = onReady
+  }, [onReady])
+
+  useLayoutEffect(() => {
+    onRangeChangeRef.current = onRangeChange
+  }, [onRangeChange])
 
   useEffect(() => {
     if (!deferInitialRender) {
@@ -253,21 +274,14 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
     }
   }, [deferInitialRender])
 
-  if (itemSignatureRef.current !== itemSignature) {
-    const estimatedSizes = itemSnapshot.map((item) => item.estimatedSize)
-    rangeMapRef.current.reset(estimatedSizes)
-    itemSignatureRef.current = itemSignature
-    shouldResetScrollRef.current = true
-  }
-
-  useEffect(() => {
-    if (!shouldResetScrollRef.current) return
-    shouldResetScrollRef.current = false
-    scrollApiRef.current?.scrollToTop()
-    forceUpdate((current) => current + 1)
+  useLayoutEffect(() => {
+    const previousSignature = committedSignatureRef.current
+    committedSignatureRef.current = itemSignature
+    if (previousSignature !== null && previousSignature !== itemSignature) {
+      scrollApiRef.current?.scrollToTop()
+    }
   }, [itemSignature])
 
-  const rangeMap = rangeMapRef.current
   const initialRenderCount = Math.max(1, overscan * 2 + 1)
   const canRenderItems =
     initialRenderReady &&
@@ -288,27 +302,26 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
       end: Math.min(rangeMap.count, initialRenderCount),
     }
   }
-  renderRangeRef.current = renderRange
+
+  useLayoutEffect(() => {
+    renderRangeRef.current = renderRange
+  }, [renderRange.start, renderRange.end])
 
   useEffect(() => {
     if (renderRange.end > renderRange.start) {
-      onRangeChange?.({ start: renderRange.start, end: renderRange.end - 1 })
+      onRangeChangeRef.current?.({ start: renderRange.start, end: renderRange.end - 1 })
     }
-  }, [onRangeChange, renderRange.end, renderRange.start])
+  }, [renderRange.end, renderRange.start])
 
   const measure = useCallback((index: number, node: HTMLElement | null) => {
     if (!node) return
 
-    const rangeMap = rangeMapRef.current
     const currentScrollState = scrollStateRef.current
-    let anchor: ViewportAnchor | null = null
-    if (currentScrollState) {
-      anchor = getViewportAnchor(
-        rangeMap,
-        Math.max(0, currentScrollState.scrollTop - contentInsetTop),
-        currentScrollState.viewportHeight
-      )
-    }
+    const anchor = getViewportAnchor(
+      rangeMap,
+      Math.max(0, currentScrollState.scrollTop - contentInsetTop),
+      currentScrollState.viewportHeight
+    )
 
     const measuredGap = index < items.length - 1 ? itemGap : 0
     const sizeDelta = rangeMap.updateSize(
@@ -328,7 +341,7 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
     }
 
     forceUpdate((current) => current + 1)
-  }, [contentInsetTop, itemGap, items.length])
+  }, [contentInsetTop, itemGap, items.length, rangeMap])
 
   const handleScroll = useCallback(
     (nextState: ScrollAreaState) => {
@@ -342,11 +355,9 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
         overscan
       )
       const dimensionsChanged =
-        !previousState ||
         previousState.viewportHeight !== nextState.viewportHeight ||
         previousState.scrollHeight !== nextState.scrollHeight
-      const scrollingChanged =
-        !previousState || previousState.isScrolling !== nextState.isScrolling
+      const scrollingChanged = previousState.isScrolling !== nextState.isScrolling
       const rangeChanged = !isSameRange(nextRange, renderRangeRef.current)
 
       if (
@@ -360,15 +371,19 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
     [contentInsetTop, overscan]
   )
 
+  const handleScrollAreaReady = useCallback((scrollApi: ScrollAreaApi) => {
+    scrollApiRef.current = scrollApi
+  }, [])
+
   const api = useMemo<VirtualListApi>(
     () => ({
       scrollToIndex(index, align = "auto") {
-        const rangeMap = rangeMapRef.current
-        const itemTop = contentInsetTop + rangeMap.positionAt(index)
-        const itemHeight = rangeMap.sizeAt(index)
+        const currentRangeMap = rangeMapRef.current
+        const itemTop = contentInsetTop + currentRangeMap.positionAt(index)
+        const itemHeight = currentRangeMap.sizeAt(index)
         const currentScrollState = scrollStateRef.current
-        const viewportHeight = currentScrollState?.viewportHeight ?? 0
-        const currentTop = currentScrollState?.scrollTop ?? 0
+        const viewportHeight = currentScrollState.viewportHeight
+        const currentTop = currentScrollState.scrollTop
         const currentBottom = currentTop + viewportHeight
 
         let nextTop = itemTop
@@ -397,8 +412,8 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
   )
 
   useEffect(() => {
-    onReady?.(api)
-  }, [api, onReady])
+    onReadyRef.current?.(api)
+  }, [api])
 
   const visibleItems = []
   for (let index = renderRange.start; index < renderRange.end; index += 1) {
@@ -412,9 +427,7 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
       contentRef={setContentRef}
       style={style}
       contentHeight={contentInsetTop + rangeMap.totalSize + contentInsets.bottom}
-      onReady={(scrollApi) => {
-        scrollApiRef.current = scrollApi
-      }}
+      onReady={handleScrollAreaReady}
       onScroll={handleScroll}
       scrollbarSize={scrollbarSize}
       minThumbSize={minThumbSize}
@@ -439,7 +452,7 @@ export function VirtualList<TItem>(props: VirtualListProps<TItem>) {
 
           return (
             <VirtualRow
-              key={getKey(item, index)}
+              key={itemSnapshot[index].key}
               index={index}
               top={rangeMap.positionAt(index)}
               measure={measure}

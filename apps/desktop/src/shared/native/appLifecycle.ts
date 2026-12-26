@@ -1,13 +1,13 @@
 import { getVersion, setDockVisibility } from "@tauri-apps/api/app";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { api, type DesktopSettings } from "../api";
-import { desktopPlatform } from "./platform";
+import { desktopPlatform, isNativeDesktop } from "./platform";
 
 export function hasNativeAppLifecycle(): boolean {
-  return isTauri();
+  return isNativeDesktop();
 }
 
 export function hasDockVisibilitySetting(): boolean {
@@ -19,7 +19,7 @@ export async function currentAppVersion(): Promise<string> {
 }
 
 export async function restartApp(): Promise<void> {
-  if (!hasNativeAppLifecycle()) throw new Error("restart is only available in the desktop app");
+  if (!hasNativeAppLifecycle()) throw new Error(t("仅桌面应用支持重启"));
   await relaunch();
 }
 

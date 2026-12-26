@@ -6,6 +6,7 @@ import { Card } from "../../shared/ui/Card";
 import { Icon } from "../../shared/ui/Icon";
 import { chevronDownIcon, chevronRightIcon, claudeIcon, dragIcon, editIcon, flatColorOrganizationIcon, openAiIcon } from "../../shared/ui/icons";
 import { TruncatedButton } from "../../shared/ui/TruncatedButton";
+import { modelProviderName } from "../../shared/utils/modelProvider";
 import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelTestResult";
 import styles from "./CursorSettings.module.scss";
 
@@ -53,10 +54,10 @@ export function cursorModelGroups(models: Model[], grouping: Exclude<CursorModel
 }
 
 export function CursorModelCards(props: CursorModelCardsProps) {
-  const builtins = props.grouping === "flat"
-    ? <div style={{ paddingTop: "10px" }}><ModelGrid {...props} sortable /></div>
-    : <div className={styles.modelGroups}>
-      {cursorModelGroups(props.models, props.grouping).map((group) => <CollapsibleGroup
+  return <div className={styles.modelGroups}>
+    {props.grouping === "flat"
+      ? <ModelGrid {...props} sortable />
+      : cursorModelGroups(props.models, props.grouping).map((group) => <CollapsibleGroup
         key={group.key}
         label={group.label}
         icon={group.icon}
@@ -77,8 +78,7 @@ export function CursorModelCards(props: CursorModelCardsProps) {
           onSetDefault={() => props.onSetDefault(model.model_hash)}
         />)}
       </CollapsibleGroup>)}
-    </div>;
-  return <div className={styles.modelGroups}>{builtins}</div>;
+  </div>;
 }
 
 function CollapsibleGroup({ label, icon, defaultOpen = true, onSettings, children }: {
@@ -257,22 +257,8 @@ function ModelGrid({
 }
 
 function providerGroup(model: Model) {
-  const key = providerDomain(model.base_url);
-  const label = model.group_name?.trim() || key;
-  return { key, label, icon: flatColorOrganizationIcon };
-}
-
-function providerDomain(baseUrl: string) {
-  const value = baseUrl.trim();
-  try {
-    return new URL(value).hostname.toLowerCase() || value;
-  } catch {
-    try {
-      return new URL(`https://${value}`).hostname.toLowerCase() || value;
-    } catch {
-      return value;
-    }
-  }
+  const name = modelProviderName(model);
+  return { key: name, label: name, icon: flatColorOrganizationIcon };
 }
 
 function typeGroup(model: Model) {

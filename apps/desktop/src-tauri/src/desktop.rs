@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use cursor_server::config::ConsoleSource;
 use cursor_server::{
     local_app::{CaState, CursorHarness},
+    store::DesktopSettings,
     App, Config, Result,
 };
 
@@ -196,6 +197,52 @@ fn launch_ca_install_terminal(_cert_path: &Path) -> std::result::Result<(), Stri
     Err("CA installation terminal is not supported on this platform".into())
 }
 
+#[tauri::command]
+fn set_tray_locale(app: AppHandle, locale: String) -> std::result::Result<(), String> {
+    tray::set_locale(&app, &locale)
+        .map_err(|error| format!("failed to update tray locale: {error}"))
+}
+
+async fn bootstrap(
+    config: Config,
+    app_handle: AppHandle,
+) -> std::result::Result<(DesktopRuntime, DesktopSettings), Box<dyn std::error::Error>> {
+    let server = App::new(config).await?;
+    #[cfg(not(dev))]
+    let server = server.merge_router(frontend::router(app_handle.clone()));
+    let listener = server.bind().await?;
+    let address = listener.local_addr()?;
+    let harness = server.harness();
+    harness.set_backend_addr(address);
+    if let Err(error) = harness.cleanup_stale_settings().await {
+        tracing::warn!(%error, "failed to clean stale Cursor proxy settings");
+    }
+    if let Err(error) = harness.restore().await {
+        tracing::warn!(%error, "failed to restore Cursor takeover at startup");
+    }
+    let desktop_settings = server.store().desktop_settings().await.unwrap_or_default();
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        let result = server.serve_on(listener, server_shutdown).await;
+        if let Err(error) = &result {
+            tracing::error!(%error, "desktop server stopped unexpectedly");
+            app_handle.exit(1);
+        }
+        result
+    });
+    Ok((
+        DesktopRuntime {
+            shutdown,
+            server: Mutex::new(Some(task)),
+            exiting: AtomicBool::new(false),
+            server_addr: address,
+            harness,
+        },
+        desktop_settings,
+    ))
+}
+
 fn create_main_window(
     app: &AppHandle,
     address: std::net::SocketAddr,
@@ -275,6 +322,7 @@ pub fn run() -> ExitCode {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             open_ca_install_terminal,
+            set_tray_locale,
             crate::update::check_portable_update,
             crate::update::install_portable_update,
         ])
@@ -308,50 +356,20 @@ pub fn run() -> ExitCode {
                 ));
                 config
             };
-            let server = tauri::async_runtime::block_on(App::new(config))?;
-            #[cfg(not(dev))]
-            let server = server.merge_router(frontend::router(app.handle().clone()));
-            let listener = tauri::async_runtime::block_on(server.bind())?;
-            let address = listener.local_addr()?;
-            let harness = server.harness();
-            harness.set_backend_addr(address);
-            if let Err(error) = tauri::async_runtime::block_on(harness.cleanup_stale_settings()) {
-                tracing::warn!(%error, "failed to clean stale Cursor proxy settings");
-            }
-            if let Err(error) = tauri::async_runtime::block_on(harness.restore()) {
-                tracing::warn!(%error, "failed to restore Cursor takeover at startup");
-            }
-            let desktop_settings =
-                tauri::async_runtime::block_on(server.store().desktop_settings())
-                    .unwrap_or_default();
+            let (runtime, desktop_settings) =
+                tauri::async_runtime::block_on(bootstrap(config, app.handle().clone()))?;
             #[cfg(target_os = "macos")]
             app.handle()
                 .set_dock_visibility(desktop_settings.show_dock_icon)?;
-            let shutdown = CancellationToken::new();
-            let server_shutdown = shutdown.clone();
-            let app_handle = app.handle().clone();
-            let task = tauri::async_runtime::spawn(async move {
-                let result = server.serve_on(listener, server_shutdown).await;
-                if let Err(error) = &result {
-                    tracing::error!(%error, "desktop server stopped unexpectedly");
-                    app_handle.exit(1);
-                }
-                result
-            });
-            app.manage(DesktopRuntime {
-                shutdown,
-                server: Mutex::new(Some(task)),
-                exiting: AtomicBool::new(false),
-                server_addr: address,
-                harness,
-            });
+            app.manage(runtime);
             if desktop_settings.silent_start && started_by_autostart {
                 tracing::info!("silent autostart enabled; starting without the main window");
             } else {
                 open_main_window(app.handle())?;
             }
-            tray::create(app)?;
+            tray::create(app.handle())?;
             crate::update::signal_ready_if_requested()?;
+            crate::update::cleanup_stale_staging_dirs();
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -373,7 +391,11 @@ pub fn run() -> ExitCode {
                 if !runtime.exiting.swap(true, Ordering::AcqRel) {
                     api.prevent_exit();
                     runtime.shutdown.cancel();
-                    let server = runtime.server.lock().expect("server lock poisoned").take();
+                    let server = runtime
+                        .server
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
                     let app = app.clone();
                     tauri::async_runtime::spawn(async move {
                         if let Some(server) = server {

@@ -1,4 +1,6 @@
 import type { CommitPromptLocale, Locale } from "../i18n/runtime";
+import { isNativeDesktop } from "./native/platform";
+import { isAbortError } from "./utils/error";
 
 export type ModelType = "openai" | "anthropic";
 
@@ -170,6 +172,13 @@ export interface OverviewTokenUsageBucket {
   output_tokens: number;
 }
 
+export interface OverviewFilter {
+  startMs?: number;
+  endMs?: number;
+  modelHashes?: string[];
+  bucketMs?: number;
+}
+
 export interface Overview {
   metrics: OverviewMetrics;
   token_usage_granularity: TokenUsageGranularity;
@@ -246,9 +255,6 @@ export interface CallDetail {
   } | null;
 }
 
-const packagedDesktop = "__TAURI_INTERNALS__" in window
-  || window.location.protocol === "tauri:"
-  || window.location.hostname === "tauri.localhost";
 const API_ROOT = "/__byok-api__/api";
 
 function parseExternalHttpUrl(raw: string): string {
@@ -272,6 +278,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
       headers: init?.body ? { "content-type": "application/json", ...init.headers } : init?.headers,
     });
   } catch (cause) {
+    if (init?.signal?.aborted || isAbortError(cause)) throw cause;
     throw new Error(t("无法连接本地管理服务"), { cause });
   }
   if (!response.ok) {
@@ -300,32 +307,32 @@ export const api = {
   deleteModel: (hash: string) => request<void>(`/models/${hash}`, { method: "DELETE" }),
   testModel: (hash: string, testId: string, signal?: AbortSignal) => request<ModelConnectivityResult>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "POST", signal }),
   cancelModelTest: (hash: string, testId: string) => request<void>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "DELETE" }),
-  overview: (filter?: { startMs: number; endMs: number; modelHashes?: string[]; bucketMs?: number }) => {
+  overview: (filter?: OverviewFilter, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (filter) {
-      params.set("start_ms", String(filter.startMs));
-      params.set("end_ms", String(filter.endMs));
+      if (filter.startMs !== undefined) params.set("start_ms", String(filter.startMs));
+      if (filter.endMs !== undefined) params.set("end_ms", String(filter.endMs));
       if (filter.modelHashes?.length) params.set("model_hashes", JSON.stringify(filter.modelHashes));
       if (filter.bucketMs) params.set("bucket_ms", String(filter.bucketMs));
     }
     const query = params.toString();
-    return request<Overview>(`/overview${query ? `?${query}` : ""}`);
+    return request<Overview>(`/overview${query ? `?${query}` : ""}`, signal ? { signal } : undefined);
   },
   cursorHarness: () => request<CursorHarnessStatus>("/harness/cursor/status"),
   initializeCursorCa: () => request<CursorHarnessStatus>("/harness/cursor/ca/initialize", { method: "POST" }),
   openCursorCaInstallTerminal: async () => {
-    if (!packagedDesktop) throw new Error(t("请在桌面应用中打开终端安装 CA"));
+    if (!isNativeDesktop()) throw new Error(t("请在桌面应用中打开终端安装 CA"));
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("open_ca_install_terminal");
   },
   copyCursorText: async (text: string) => {
-    if (!packagedDesktop) throw new Error(t("请在桌面应用中复制到系统剪贴板"));
+    if (!isNativeDesktop()) throw new Error(t("请在桌面应用中复制到系统剪贴板"));
     const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
     await writeText(text);
   },
   setCursorEnabled: (enabled: boolean) => request<CursorHarnessStatus>("/harness/cursor/enabled", { method: "PUT", body: JSON.stringify({ enabled }) }),
   restartCursor: () => request<CursorHarnessStatus>("/harness/cursor/restart", { method: "POST" }),
-  calls: () => request<LlmCall[]>("/llm-calls?limit=200"),
+  calls: (signal?: AbortSignal) => request<LlmCall[]>("/llm-calls?limit=200", signal ? { signal } : undefined),
   call: (id: string) => request<CallDetail>(`/llm-calls/${encodeURIComponent(id)}`),
   openCallDetails: async (id: string) => {
     const url = new URL(window.location.href);
@@ -334,7 +341,7 @@ export const api = {
   },
   openExternalUrl: async (url: string) => {
     const normalized = parseExternalHttpUrl(url);
-    if (packagedDesktop) {
+    if (isNativeDesktop()) {
       const { openUrl } = await import("@tauri-apps/plugin-opener");
       await openUrl(normalized);
       return;

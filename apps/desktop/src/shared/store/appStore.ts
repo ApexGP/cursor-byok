@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
-import { api, type CursorHarnessStatus, type LlmCall, type Model, type ModelInput, type Overview, type PortSettings, type TokenPricingSettings } from "../api";
+import { api, type CursorHarnessStatus, type Model, type ModelInput, type PortSettings, type TokenPricingSettings } from "../api";
 import { applyTheme, isThemeId, type ThemeId } from "../theme/theme";
+import { errorMessage } from "../utils/error";
 
 export const DEFAULT_TOKEN_PRICING: TokenPricingSettings = {
   input_per_million: 5.0,
@@ -12,8 +13,6 @@ export const DEFAULT_TOKEN_PRICING: TokenPricingSettings = {
 export type AppSnapshot = {
   models: Model[];
   defaultModelId: string | null;
-  calls: LlmCall[];
-  overview: Overview;
   detailed: boolean;
   ports: PortSettings;
   pricing: TokenPricingSettings;
@@ -22,6 +21,7 @@ export type AppSnapshot = {
   theme: ThemeId;
   cursorHarness: CursorHarnessStatus | null;
   cursorBusy: boolean;
+  dataVersion: number;
 };
 
 const savedTheme = (): ThemeId => {
@@ -32,22 +32,6 @@ const savedTheme = (): ThemeId => {
 let snapshot: AppSnapshot = {
   models: [],
   defaultModelId: null,
-  calls: [],
-  overview: {
-    metrics: {
-      llm_calls: 0,
-      successful_calls: 0,
-      failed_calls: 0,
-      token_usage: 0,
-      prompt_tokens: 0,
-      input_tokens: 0,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-      output_tokens: 0,
-    },
-    token_usage_granularity: "day",
-    token_usage_series: [],
-  },
   detailed: false,
   ports: { proxy_port: 0, service_port: 0 },
   pricing: DEFAULT_TOKEN_PRICING,
@@ -56,6 +40,7 @@ let snapshot: AppSnapshot = {
   theme: savedTheme(),
   cursorHarness: null,
   cursorBusy: false,
+  dataVersion: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -70,7 +55,30 @@ async function perform(task: () => Promise<void>) {
   try {
     await task();
   } catch (cause) {
-    update({ error: cause instanceof Error ? cause.message : String(cause) });
+    update({ error: errorMessage(cause) });
+  }
+}
+
+async function runRefresh(bumpDataVersion: boolean): Promise<void> {
+  update({
+    busy: true,
+    error: null,
+    ...(bumpDataVersion ? { dataVersion: snapshot.dataVersion + 1 } : {}),
+  });
+  try {
+    const [models, defaultModel, settings, ports, pricing, cursorHarness] = await Promise.all([
+      api.models(),
+      api.defaultModel(),
+      api.observability(),
+      api.ports(),
+      api.pricingSettings(),
+      api.cursorHarness(),
+    ]);
+    update({ models, defaultModelId: defaultModel.model_id, detailed: settings.detailed, ports, pricing, cursorHarness });
+  } catch (cause) {
+    update({ error: errorMessage(cause) });
+  } finally {
+    update({ busy: false });
   }
 }
 
@@ -81,31 +89,55 @@ export const appStore = {
   },
   getSnapshot: () => snapshot,
 
-  async refresh() {
-    update({ busy: true, error: null });
+  bumpDataVersion(): void {
+    update({ dataVersion: snapshot.dataVersion + 1 });
+  },
+
+  async refresh(): Promise<void> {
+    await runRefresh(false);
+  },
+
+  async refreshAll(): Promise<void> {
+    await runRefresh(true);
+  },
+
+  async refreshModels(options?: { includeDefault?: boolean }): Promise<void> {
+    if (snapshot.error !== null) update({ error: null });
     try {
-      const [models, defaultModel, calls, overview, settings, ports, pricing, cursorHarness] = await Promise.all([
-        api.models(),
-        api.defaultModel(),
-        api.calls(),
-        api.overview(),
-        api.observability(),
-        api.ports(),
-        api.pricingSettings(),
-        api.cursorHarness(),
-      ]);
-      update({ models, defaultModelId: defaultModel.model_id, calls, overview, detailed: settings.detailed, ports, pricing, cursorHarness });
+      if (options?.includeDefault) {
+        const [models, defaultModel, cursorHarness] = await Promise.all([
+          api.models(),
+          api.defaultModel(),
+          api.cursorHarness(),
+        ]);
+        update({ models, defaultModelId: defaultModel.model_id, cursorHarness });
+      } else {
+        const [models, cursorHarness] = await Promise.all([
+          api.models(),
+          api.cursorHarness(),
+        ]);
+        update({ models, cursorHarness });
+      }
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
+    }
+  },
+
+  async refreshCursorHarness(): Promise<void> {
+    update({ cursorBusy: true, error: null });
+    try {
+      update({ cursorHarness: await api.cursorHarness() });
+    } catch (cause) {
+      update({ error: errorMessage(cause) });
     } finally {
-      update({ busy: false });
+      update({ cursorBusy: false });
     }
   },
 
   async deleteModel(modelHash: string) {
     await perform(async () => {
       await api.deleteModel(modelHash);
-      await appStore.refresh();
+      await appStore.refreshModels({ includeDefault: true });
     });
   },
 
@@ -115,7 +147,7 @@ export const appStore = {
       const saved = await api.setDefaultModel(modelId);
       update({ defaultModelId: saved.model_id });
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
     } finally {
       update({ cursorBusy: false });
     }
@@ -128,30 +160,30 @@ export const appStore = {
       update({ cursorHarness: status });
       return status;
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
       return null;
     } finally { update({ cursorBusy: false }); }
   },
   async setCursorEnabled(enabled: boolean) {
     update({ cursorBusy: true, error: null });
     try { update({ cursorHarness: await api.setCursorEnabled(enabled) }); }
-    catch (cause) { update({ error: cause instanceof Error ? cause.message : String(cause) }); }
+    catch (cause) { update({ error: errorMessage(cause) }); }
     finally { update({ cursorBusy: false }); }
   },
   async restartCursor() {
     update({ cursorBusy: true, error: null });
     try { update({ cursorHarness: await api.restartCursor() }); }
-    catch (cause) { update({ error: cause instanceof Error ? cause.message : String(cause) }); }
+    catch (cause) { update({ error: errorMessage(cause) }); }
     finally { update({ cursorBusy: false }); }
   },
   async createModels(models: ModelInput[]) {
     update({ cursorBusy: true, error: null });
     try {
       const created = await api.createModels(models);
-      await appStore.refresh();
+      await appStore.refreshModels({ includeDefault: true });
       return created;
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
       return null;
     } finally { update({ cursorBusy: false }); }
   },
@@ -159,10 +191,10 @@ export const appStore = {
     update({ cursorBusy: true, error: null });
     try {
       const updated = await api.updateModel(hash, model);
-      await appStore.refresh();
+      await appStore.refreshModels();
       return updated;
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
       return null;
     } finally { update({ cursorBusy: false }); }
   },
@@ -189,19 +221,11 @@ export const appStore = {
     } catch (cause) {
       update({
         models: previous,
-        error: cause instanceof Error ? cause.message : String(cause),
+        error: errorMessage(cause),
       });
       return false;
     } finally {
       update({ cursorBusy: false });
-    }
-  },
-
-  async refreshCalls() {
-    try {
-      update({ calls: await api.calls() });
-    } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
     }
   },
 
@@ -217,7 +241,7 @@ export const appStore = {
       update({ ports: await api.setPorts(ports) });
       return true;
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
       return false;
     }
   },
@@ -227,7 +251,7 @@ export const appStore = {
       update({ pricing: await api.setPricingSettings(pricing) });
       return true;
     } catch (cause) {
-      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      update({ error: errorMessage(cause) });
       return false;
     }
   },

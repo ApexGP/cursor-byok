@@ -21,7 +21,6 @@
   "license": "MIT",
   "dependencies": {
     "@floating-ui/dom": "^1.8.0",
-    "@iconify/json": "^2.2.519",
     "@iconify/react": "^6.0.2",
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-autostart": "^2.5.1",

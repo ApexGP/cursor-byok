@@ -1,25 +1,5 @@
-@use "../../styles/typography" as type;
-
-.row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  padding: 16px;
-
-  & + & {
-    border-top: 1px solid var(--vscode-sideBar-border);
-  }
-
-  > div {
-    display: grid;
-    gap: 5px;
-  }
-
-  small {
-    color: var(--vscode-descriptionForeground);
-    font-size: type.$font-size-xs;
-  }
+.dividedRow + .dividedRow {
+  border-top: 1px solid var(--vscode-sideBar-border);
 }
 
 .updateDot {
