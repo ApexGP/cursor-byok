@@ -8,6 +8,8 @@ check:
 	cargo test --workspace --all-targets
 	npm --prefix apps/desktop run check
 	node --test .github/scripts/*.test.mjs
+	node --test support/diagnostics/*.test.mjs
+	node --test support/diagnostics-relay/test/*.test.mjs
 
 dev-web:
 	npm --prefix apps/desktop run dev:web

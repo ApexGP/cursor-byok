@@ -1,4 +1,6 @@
 # Reproducible performance and retrieval-quality benchmark for Semble.
+[workspace]
+
 [package]
 name = "semble-benchmark"
 version = "0.1.0"

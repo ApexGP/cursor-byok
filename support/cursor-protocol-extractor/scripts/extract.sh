@@ -11,6 +11,14 @@ OUTPUT_DEFAULT="$REPOSITORY_DIR/protocols/cursor"
 
 INPUT_ROOT="${1:-$INPUT_DEFAULT}"
 OUTPUT_DIR="${2:-$OUTPUT_DEFAULT}"
+PACKAGES_DEFAULT="agent.v1,aiserver.v1"
+if [[ $# -ge 3 ]]; then
+  PACKAGES="$3"
+elif [[ "${EXTRACT_PACKAGES+x}" == "x" ]]; then
+  PACKAGES="$EXTRACT_PACKAGES"
+else
+  PACKAGES="$PACKAGES_DEFAULT"
+fi
 
 canonicalize_path() {
   local path="$1"
@@ -120,6 +128,9 @@ EXTRACT_ARGS=()
 for INPUT_PATH in "${INPUT_PATHS[@]}"; do
   EXTRACT_ARGS+=( -input "$INPUT_PATH" )
 done
+if [[ -n "$PACKAGES" ]]; then
+  EXTRACT_ARGS+=( -packages "$PACKAGES" )
+fi
 
 (
   cd "$PROJECT_DIR"

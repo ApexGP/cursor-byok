@@ -6,14 +6,15 @@
 
 # Rust / Node build output
 /target/
-/server/target/
 /bin/
-gen/
+/support/cursor-protocol-extractor/gen/
 /apps/desktop/src-tauri/gen/
 /.tauri/
 dist/
 node_modules/
-frontend/bindings
+.wrangler/
+/support/benchmarks/semble/results/
+/support/benchmarks/semble/target/
 
 # Local runtime data and logs
 .task
@@ -26,23 +27,6 @@ logs.zip
 cursor-server.db
 cursor-server.db-shm
 cursor-server.db-wal
-.cursor-local-assistant
-.cursor-local-assistant-v2
-.cursor-app-formatted/
-
-# Downloaded / generated archives
-claude-server.tar
-cursor-server.tar
-server-node/cursor.tar
-server-go/cursor.tar
-server-go/log/
-proto/extensions-cursor-app/
-cursor-tab-server/cursor-tab-server-linux-amd64.tar
 
 # Local debugging artifacts
 /snapshot_*.png
-
-# Generated protocol sources, keep the two checked-in contracts
-/scripts/cursor-proto/proto/*
-!/scripts/cursor-proto/proto/agent_v1.proto
-!/scripts/cursor-proto/proto/aiserver_v1.proto

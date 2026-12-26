@@ -167,7 +167,6 @@ cursor-byok/
 │   └── cursor/        # Cursor 协议定义的唯一来源
 ├── support/           # 仓库辅助设施
 │   ├── cursor-protocol-extractor/ # 协议提取与 Go 代码生成
-│   ├── cursor-capture/            # 协议抓取与调试
 │   ├── diagnostics/               # 供 agent 解析 Issue JSON 的脚本
 │   ├── diagnostics-relay/         # 诊断包上传的 Cloudflare Worker
 │   └── benchmarks/                # 代码搜索与索引基准

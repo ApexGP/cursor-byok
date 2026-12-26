@@ -33,25 +33,25 @@
 需要本机 `PATH` 中存在 `codegraph`。从工作区根目录运行：
 
 ```sh
-cargo run --release -p semble-benchmark
+cargo run --release --manifest-path support/benchmarks/semble/Cargo.toml
 ```
 
 需要用于 CI 或本地回归检查时增加 `--check`。跑分报告仍会正常生成，但任一 Semble 轨道低于 [`quality-gates.json`](./quality-gates.json) 中的公开质量下限时，命令会返回失败。完整双系统报告还要求 Semble 的缓存加载，以及符号查询的 P50、P95，均不超过 CodeGraph 的 90%：
 
 ```sh
-cargo run --release -p semble-benchmark -- --check
+cargo run --release --manifest-path support/benchmarks/semble/Cargo.toml -- --check
 ```
 
 只验证 Semble 查询效果和质量门槛、跳过耗时较长的 CodeGraph 重建时使用：
 
 ```sh
-cargo run --release -p semble-benchmark -- --semble-only --check
+cargo run --release --manifest-path support/benchmarks/semble/Cargo.toml -- --semble-only --check
 ```
 
 工具默认自行拉取固定提交，并清空隔离的基准索引，模型缓存保留。CodeGraph 使用位于 `target` 下的独立 Git 工作副本，不会创建、覆盖或删除传入代码库中的 `.codegraph`。已有精确提交的工作区可以复用：
 
 ```sh
-cargo run --release -p semble-benchmark -- \
+cargo run --release --manifest-path support/benchmarks/semble/Cargo.toml -- \
   --source react=/path/to/react \
   --source vue=/path/to/vue \
   --repetitions 5

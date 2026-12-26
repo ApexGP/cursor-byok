@@ -56,7 +56,7 @@ npm --prefix apps/desktop install
 | `make dev-web` | Run the desktop frontend with Vite |
 | `make dev-server` | Run the local Rust service |
 | `make dev-desktop` | Run the Tauri desktop application |
-| `make check` | Format, Clippy, workspace tests, frontend check, release-script tests |
+| `make check` | Format, Clippy, workspace tests, frontend check, release and diagnostics tests |
 | `make build-web` | Build the frontend |
 | `make build-server` | Build the local service |
 | `make build-desktop` | Build Tauri installers |
@@ -68,16 +68,15 @@ Tauri's dev watcher watches every Cargo workspace member and honors only
 not rebuild the app. Restart `make dev-desktop` after changing it.
 
 `make check` is the minimum local gate: formatting, workspace Clippy and tests,
-the frontend check, and release-script tests. CI repeats those on Linux and
+the frontend check, release-script tests, `support/diagnostics` parser tests,
+and `support/diagnostics-relay` tests. CI repeats those on Linux and
 additionally runs:
 
 - macOS and Windows: platform Clippy for the desktop crate and native SQLite
   storage tests.
-- Frontend job: `support/diagnostics` parser tests and
-  `support/diagnostics-relay` tests.
-- Go tests for `support/cursor-capture` and
-  `support/cursor-protocol-extractor` are not covered by CI. Run them locally
-  when touching those tools.
+
+Go tests for `support/cursor-protocol-extractor` are not covered by CI. Run them
+locally when touching that tool.
 
 CI must be green on Linux, macOS, and Windows before merge. A local run is not
 evidence of CI success.
@@ -124,7 +123,7 @@ cursor-byok/
 │   └── tests/                     # cross-module integration tests
 ├── crates/semble-core/            # local code index and search core
 ├── protocols/cursor/              # Cursor protocol source of truth
-├── support/                       # capture, extraction, diagnostics, benchmarks
+├── support/                       # extraction, diagnostics, benchmarks
 ├── Cargo.toml
 └── Makefile
 ```

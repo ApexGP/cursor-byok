@@ -1,28 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
+import {
+  assertRepository,
+  isDirectExecution,
+  normalizeSemver,
+  readOptions,
+  required,
+} from "./_cli.mjs";
 
-const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const IGNORED_SUBJECTS = [/^ci:\s*trigger workflows$/i];
-
-function readOptions(args) {
-  const options = new Map();
-  for (let index = 0; index < args.length; index += 2) {
-    const name = args[index];
-    const value = args[index + 1];
-    if (!name?.startsWith("--") || value === undefined) {
-      throw new Error(`invalid argument near ${name ?? "end of command"}`);
-    }
-    options.set(name.slice(2), value);
-  }
-  return options;
-}
-
-function required(options, name) {
-  const value = options.get(name)?.trim();
-  if (!value) throw new Error(`--${name} is required`);
-  return value;
-}
 
 export function buildReleaseNotes({
   version,
@@ -31,13 +17,8 @@ export function buildReleaseNotes({
   commits,
   pullRequests = [],
 }) {
-  const normalizedVersion = version.replace(/^v/, "");
-  if (!VERSION_PATTERN.test(normalizedVersion)) {
-    throw new Error(`invalid semantic version: ${version}`);
-  }
-  if (!/^[^/\s]+\/[^/\s]+$/.test(repository)) {
-    throw new Error(`invalid GitHub repository: ${repository}`);
-  }
+  const normalizedVersion = normalizeSemver(version);
+  assertRepository(repository);
   const pullRequestIndex = pullRequestCommitIndex(pullRequests);
   const changes = commits
     .filter(
@@ -266,15 +247,9 @@ function mergedPullRequests(repository, version, previous) {
 
 async function main() {
   const options = readOptions(process.argv.slice(2));
-  const version = required(options, "version").replace(/^v/, "");
-  const repository = required(options, "repository");
+  const version = normalizeSemver(required(options, "version"));
+  const repository = assertRepository(required(options, "repository"));
   const output = required(options, "output");
-  if (!VERSION_PATTERN.test(version)) {
-    throw new Error(`invalid semantic version: ${version}`);
-  }
-  if (!/^[^/\s]+\/[^/\s]+$/.test(repository)) {
-    throw new Error(`invalid GitHub repository: ${repository}`);
-  }
   const previous = options.get("previous-tag")?.trim() || previousTag(version);
   const pullRequests = mergedPullRequests(repository, version, previous);
   const notes = buildReleaseNotes({
@@ -290,7 +265,7 @@ async function main() {
   );
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isDirectExecution(import.meta.url, process.argv[1])) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

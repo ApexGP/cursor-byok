@@ -14,8 +14,8 @@ import (
 	"github.com/jhump/protoreflect/desc/protoparse"
 )
 
-// moduleStartRe 匹配 Webpack 数字模块的函数起点。
-var moduleStartRe = regexp.MustCompile(`(?:^|,)\s*(\d+)\s*:\s*(?:function\s*\(\s*[\w$,\s]*\s*\)|\(\s*[\w$,\s]*\s*\)\s*=>)\s*\{`)
+// moduleStartRe 匹配 Webpack 数字模块的函数起点（含 ES6 方法简写 1234(t,e,r){）。
+var moduleStartRe = regexp.MustCompile(`(?:^|[,{])\s*(\d+)\s*(?::\s*(?:function\s*\(\s*[\w$,\s]*\s*\)|\(\s*[\w$,\s]*\s*\)\s*=>)|\(\s*[\w$,\s]*\s*\))\s*\{`)
 
 // buildModuleStarts 收集 bundle 内全部模块起始位置。
 func buildModuleStarts(text string) []int {
@@ -75,8 +75,8 @@ func buildModuleImportIndex(text string, moduleStarts []int) map[int]map[string]
 }
 
 // ExtractProtosFromFiles 分别提取各 bundle，规范化类型引用后按全限定名合并。
-// 多个 bundle 出现同名声明时优先保留靠前输入。
-func ExtractProtosFromFiles(inputFiles []string, outputDir string) {
+// 多个 bundle 出现同名声明时优先保留靠前输入；allowedPackages 非空时仅写出指定协议包。
+func ExtractProtosFromFiles(inputFiles []string, outputDir string, allowedPackages map[string]bool) {
 	activeDiagnostics = newExtractionDiagnostics()
 	defer func() {
 		activeDiagnostics = nil
@@ -127,7 +127,7 @@ func ExtractProtosFromFiles(inputFiles []string, outputDir string) {
 
 	resolver := newTypeResolver(messages, enums, nil, nil)
 
-	generateProtos(messages, enums, services, resolver, outputDir)
+	generateProtos(messages, enums, services, resolver, outputDir, allowedPackages)
 
 	validateErr := validateGeneratedProtos(outputDir, activeDiagnostics)
 
@@ -147,28 +147,35 @@ func ExtractProtosFromFiles(inputFiles []string, outputDir string) {
 	fmt.Printf("提取完成: %d 个消息, %d 个枚举, %d 个服务\n", len(messages), len(enums), len(services))
 }
 
-// normalizeTypeReferences 把字段和方法引用统一转换为全限定类型名。
+// normalizeTypeReferences 把字段和方法引用统一转换为全限定类型名，并补齐紧凑 DSL 引用类别。
 func normalizeTypeReferences(messages []Message, services []Service, resolver *TypeResolver) {
-	resolve := func(ref any, contextPos int, moduleStart int, pkg string, kind string) any {
+	resolve := func(ref any, contextPos int, moduleStart int, pkg string, kind string) (any, string) {
 		symbol, ok := ref.(string)
 		if !ok || strings.TrimSpace(symbol) == "" {
-			return ref
+			return ref, kind
 		}
-		if typeName, resolved := resolver.ResolveTypeName(symbol, contextPos, moduleStart, pkg, kind); resolved {
-			return typeName
+		expectedKind := kind
+		if expectedKind == "ref" {
+			expectedKind = ""
 		}
-		return ref
+		if typeName, resolvedKind, resolved := resolver.ResolveTypeWithKind(symbol, contextPos, moduleStart, pkg, expectedKind); resolved {
+			if kind == "ref" && resolvedKind != "" {
+				return typeName, resolvedKind
+			}
+			return typeName, kind
+		}
+		return ref, kind
 	}
 
 	for messageIndex := range messages {
 		message := &messages[messageIndex]
 		for fieldIndex := range message.Fields {
 			field := &message.Fields[fieldIndex]
-			if field.Kind == "message" || field.Kind == "enum" {
-				field.T = resolve(field.T, message.Pos, message.ModuleStart, message.Package, field.Kind)
+			if field.Kind == "message" || field.Kind == "enum" || field.Kind == "ref" {
+				field.T, field.Kind = resolve(field.T, message.Pos, message.ModuleStart, message.Package, field.Kind)
 			}
-			if field.Kind == "map" && (field.MapValueKind == "message" || field.MapValueKind == "enum") {
-				field.MapValueT = resolve(field.MapValueT, message.Pos, message.ModuleStart, message.Package, field.MapValueKind)
+			if field.Kind == "map" && (field.MapValueKind == "message" || field.MapValueKind == "enum" || field.MapValueKind == "ref") {
+				field.MapValueT, field.MapValueKind = resolve(field.MapValueT, message.Pos, message.ModuleStart, message.Package, field.MapValueKind)
 			}
 		}
 	}
@@ -177,11 +184,15 @@ func normalizeTypeReferences(messages []Message, services []Service, resolver *T
 		service := &services[serviceIndex]
 		for methodIndex := range service.Methods {
 			method := &service.Methods[methodIndex]
-			if typeName, ok := resolve(method.InputType, service.Pos, service.ModuleStart, service.Package, "message").(string); ok {
-				method.InputType = typeName
+			if resolved, _ := resolve(method.InputType, service.Pos, service.ModuleStart, service.Package, "message"); resolved != nil {
+				if typeName, ok := resolved.(string); ok {
+					method.InputType = typeName
+				}
 			}
-			if typeName, ok := resolve(method.OutputType, service.Pos, service.ModuleStart, service.Package, "message").(string); ok {
-				method.OutputType = typeName
+			if resolved, _ := resolve(method.OutputType, service.Pos, service.ModuleStart, service.Package, "message"); resolved != nil {
+				if typeName, ok := resolved.(string); ok {
+					method.OutputType = typeName
+				}
 			}
 		}
 	}
@@ -345,14 +356,45 @@ func declarationCoverage(text string, messages []Message, enums []Enum, services
 	collect(legacyEnumDeclarationRe)
 
 	extracted := make(map[string]bool)
+	extractedMsgByShort := make(map[string]string, len(messages))
 	for _, message := range messages {
 		extracted[message.TypeName] = true
+		if message.ShortName != "" {
+			extractedMsgByShort[message.ShortName] = message.TypeName
+		}
 	}
+	extractedEnumByShort := make(map[string]string, len(enums))
 	for _, enum := range enums {
 		extracted[enum.TypeName] = true
+		if enum.ShortName != "" {
+			extractedEnumByShort[enum.ShortName] = enum.TypeName
+		}
 	}
 	for _, service := range services {
 		extracted[service.TypeName] = true
+	}
+
+	for _, match := range compactDollarDeclRe.FindAllStringSubmatch(text, -1) {
+		shortName := strings.TrimSpace(match[1])
+		if shortName == "" {
+			continue
+		}
+		if typeName, ok := extractedMsgByShort[shortName]; ok {
+			declared[typeName] = true
+		} else {
+			declared["compact:"+shortName] = true
+		}
+	}
+	for _, match := range compactEnumDeclRe.FindAllStringSubmatch(text, -1) {
+		shortName := strings.TrimSpace(match[1])
+		if shortName == "" {
+			continue
+		}
+		if typeName, ok := extractedEnumByShort[shortName]; ok {
+			declared[typeName] = true
+		} else {
+			declared["compact-enum:"+shortName] = true
+		}
 	}
 
 	matched := 0

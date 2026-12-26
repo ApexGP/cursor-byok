@@ -3,9 +3,29 @@ members = [
     "server",
     "apps/desktop/src-tauri",
     "crates/semble-core",
-    "support/benchmarks/semble",
 ]
+exclude = ["support/benchmarks/semble"]
 resolver = "2"
+
+[workspace.dependencies]
+axum = "0.8"
+dirs = "6"
+hex = "0.4"
+parking_lot = "0.12"
+regex = "1"
+reqwest = { version = "0.12", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+windows-sys = "0.61"
+zip = { version = "4", default-features = false, features = ["deflate"] }
 
 # Keep local Rust builds compact. Full dependency debug info and incremental
 # object caches dominate target/ in this workspace, while line tables for our

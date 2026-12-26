@@ -26,8 +26,6 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
     #[error("serialization error: {0}")]
     Serialization(String),
 }

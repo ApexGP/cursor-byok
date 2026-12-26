@@ -173,7 +173,7 @@ func buildWebpackExportAliasIndex(text string, moduleStarts []int) aliasIndex {
 		aliasSets[moduleStart][root][alias] = true
 	}
 
-	// Webpack 通过 n.d(t, { KS: () => T }) 暴露成员；服务使用 r.KS，消息定义使用局部符号 T。
+	// Webpack 对象形式：n.d(t, { KS: () => T })。
 	for _, blockMatch := range webpackExportBlockRe.FindAllStringIndex(text, -1) {
 		moduleStart := moduleStartForPos(moduleStarts, blockMatch[0])
 		blockStart := blockMatch[1] - 1
@@ -184,6 +184,37 @@ func buildWebpackExportAliasIndex(text string, moduleStarts []int) aliasIndex {
 		block := text[blockStart:blockEnd]
 		for _, entry := range webpackExportEntryRe.FindAllStringSubmatch(block, -1) {
 			addAlias(moduleStart, entry[2], entry[1])
+		}
+	}
+
+	// Webpack 数组形式：e.d(r, ["Qd", 0, a, ...]) 或 e.d(r, ["Qd", () => a, ...])。
+	for _, blockMatch := range webpackArrayExportBlockRe.FindAllStringIndex(text, -1) {
+		moduleStart := moduleStartForPos(moduleStarts, blockMatch[0])
+		blockStart := blockMatch[1] - 1
+		blockEnd := findMatchingDelimiter(text, blockStart, '[', ']')
+		if blockEnd == -1 {
+			continue
+		}
+		elements := splitTopLevelElements(text[blockStart+1 : blockEnd-1])
+		for i := 0; i+1 < len(elements); {
+			exportName, ok := unquoteJSString(elements[i])
+			if !ok {
+				i++
+				continue
+			}
+			second := strings.TrimSpace(elements[i+1])
+			if second == "0" && i+2 < len(elements) {
+				target := strings.TrimSpace(elements[i+2])
+				if jsIdentRe.MatchString(target) {
+					addAlias(moduleStart, target, exportName)
+				}
+				i += 3
+				continue
+			}
+			if getter := webpackArrayGetterRe.FindStringSubmatch(second); getter != nil {
+				addAlias(moduleStart, getter[1], exportName)
+			}
+			i += 2
 		}
 	}
 
@@ -252,11 +283,10 @@ func pickBestDefinition(candidates []symbolDef, contextPos int, contextModuleSta
 		}
 	}
 
-	if strings.TrimSpace(preferredPkg) != "" {
+	if contextModuleStart > 0 {
 		tmp := make([]symbolDef, 0, len(filtered))
 		for _, item := range filtered {
-			pkg, _ := parseTypeName(item.TypeName)
-			if pkg == preferredPkg {
+			if item.ModuleStart == contextModuleStart {
 				tmp = append(tmp, item)
 			}
 		}
@@ -265,10 +295,11 @@ func pickBestDefinition(candidates []symbolDef, contextPos int, contextModuleSta
 		}
 	}
 
-	if contextModuleStart > 0 {
+	if strings.TrimSpace(preferredPkg) != "" {
 		tmp := make([]symbolDef, 0, len(filtered))
 		for _, item := range filtered {
-			if item.ModuleStart == contextModuleStart {
+			pkg, _ := parseTypeName(item.TypeName)
+			if pkg == preferredPkg {
 				tmp = append(tmp, item)
 			}
 		}
@@ -312,93 +343,95 @@ func pickBestDefinition(candidates []symbolDef, contextPos int, contextModuleSta
 
 // ResolveTypeName 把局部变量、别名或短名称解析为全限定类型名。
 func (resolver *TypeResolver) ResolveTypeName(ref string, contextPos int, contextModuleStart int, preferredPkg string, expectedKind string) (string, bool) {
+	typeName, _, ok := resolver.ResolveTypeWithKind(ref, contextPos, contextModuleStart, preferredPkg, expectedKind)
+	return typeName, ok
+}
+
+// ResolveTypeWithKind 解析符号为全限定类型名及其类别（message/enum）。
+func (resolver *TypeResolver) ResolveTypeWithKind(ref string, contextPos int, contextModuleStart int, preferredPkg string, expectedKind string) (string, string, bool) {
 	if resolver == nil {
-		return "", false
+		return "", "", false
 	}
 
 	trimmed := strings.TrimSpace(ref)
 	if trimmed == "" {
-		return "", false
+		return "", "", false
 	}
 	if looksLikeFullTypeName(trimmed) {
-		return trimmed, true
+		return trimmed, expectedKind, true
 	}
 
-	resolveBySymbol := func(symbol string, preferSameModule bool) (string, bool) {
+	resolveBySymbol := func(symbol string, targetModuleStart int) (string, string, bool) {
 		candidates := resolver.bySymbol[symbol]
 		if len(candidates) == 0 {
-			return "", false
-		}
-		moduleStart := 0
-		if preferSameModule {
-			moduleStart = contextModuleStart
-		}
-		best, ok := pickBestDefinition(candidates, contextPos, moduleStart, preferredPkg, expectedKind)
-		if !ok {
-			return "", false
-		}
-		return best.TypeName, true
-	}
-	resolveByAlias := func(symbol string, targetModuleStart int) (string, bool) {
-		candidates := resolver.byAlias[symbol]
-		if len(candidates) == 0 {
-			return "", false
+			return "", "", false
 		}
 		best, ok := pickBestDefinition(candidates, contextPos, targetModuleStart, preferredPkg, expectedKind)
 		if !ok {
-			return "", false
+			return "", "", false
 		}
-		return best.TypeName, true
+		return best.TypeName, best.Kind, true
 	}
-	resolveByShort := func(symbol string, preferSameModule bool) (string, bool) {
+	resolveByAlias := func(symbol string, targetModuleStart int) (string, string, bool) {
+		candidates := resolver.byAlias[symbol]
+		if len(candidates) == 0 {
+			return "", "", false
+		}
+		best, ok := pickBestDefinition(candidates, contextPos, targetModuleStart, preferredPkg, expectedKind)
+		if !ok {
+			return "", "", false
+		}
+		return best.TypeName, best.Kind, true
+	}
+	resolveByShort := func(symbol string, targetModuleStart int) (string, string, bool) {
 		candidates := resolver.byShort[symbol]
 		if len(candidates) == 0 {
-			return "", false
+			return "", "", false
 		}
-		moduleStart := 0
-		if preferSameModule {
-			moduleStart = contextModuleStart
-		}
-		best, ok := pickBestDefinition(candidates, contextPos, moduleStart, preferredPkg, expectedKind)
+		best, ok := pickBestDefinition(candidates, contextPos, targetModuleStart, preferredPkg, expectedKind)
 		if !ok {
-			return "", false
+			return "", "", false
 		}
-		return best.TypeName, true
+		return best.TypeName, best.Kind, true
 	}
 
-	if typeName, ok := resolveBySymbol(trimmed, !strings.Contains(trimmed, ".")); ok {
-		return typeName, true
-	}
-	if typeName, ok := resolveByAlias(trimmed, 0); ok {
-		return typeName, true
-	}
-	if typeName, ok := resolveByShort(trimmed, !strings.Contains(trimmed, ".")); ok {
-		return typeName, true
-	}
-
-	if strings.Contains(trimmed, ".") {
-		parts := strings.Split(trimmed, ".")
-		first := parts[0]
-		last := parts[len(parts)-1]
-		targetModuleStart := 0
-		if imports := resolver.moduleImports[contextModuleStart]; imports != nil {
-			targetModuleStart = imports[first]
+	if !strings.Contains(trimmed, ".") {
+		if typeName, kind, ok := resolveBySymbol(trimmed, contextModuleStart); ok {
+			return typeName, kind, true
 		}
-		if typeName, ok := resolveByAlias(last, targetModuleStart); ok {
-			return typeName, true
+		if typeName, kind, ok := resolveByAlias(trimmed, contextModuleStart); ok {
+			return typeName, kind, true
 		}
-		if typeName, ok := resolveBySymbol(last, false); ok {
-			return typeName, true
+		if typeName, kind, ok := resolveByShort(trimmed, contextModuleStart); ok {
+			return typeName, kind, true
 		}
-		if typeName, ok := resolveByShort(last, false); ok {
-			return typeName, true
-		}
-		if typeName, ok := resolveBySymbol(first, false); ok {
-			return typeName, true
-		}
+		return "", "", false
 	}
 
-	return "", false
+	parts := strings.Split(trimmed, ".")
+	first := parts[0]
+	last := parts[len(parts)-1]
+	targetModuleStart := 0
+	if imports := resolver.moduleImports[contextModuleStart]; imports != nil {
+		targetModuleStart = imports[first]
+	}
+	if typeName, kind, ok := resolveByAlias(last, targetModuleStart); ok {
+		return typeName, kind, true
+	}
+	if typeName, kind, ok := resolveBySymbol(last, targetModuleStart); ok {
+		return typeName, kind, true
+	}
+	if typeName, kind, ok := resolveByShort(trimmed, 0); ok {
+		return typeName, kind, true
+	}
+	if typeName, kind, ok := resolveByShort(last, targetModuleStart); ok {
+		return typeName, kind, true
+	}
+	if typeName, kind, ok := resolveBySymbol(first, contextModuleStart); ok {
+		return typeName, kind, true
+	}
+
+	return "", "", false
 }
 
 // fallbackTypeToken 从无法解析的引用生成合法类型占位名。

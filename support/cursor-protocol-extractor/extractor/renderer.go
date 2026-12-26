@@ -359,9 +359,13 @@ func resolveFieldTypeWithPkg(f Field, resolver *TypeResolver, parentPath string,
 		}
 	}
 
-	if f.Kind == "message" || f.Kind == "enum" {
+	if f.Kind == "message" || f.Kind == "enum" || f.Kind == "ref" {
 		if ref, ok := f.T.(string); ok {
-			return resolveNamedType(ref, f.Kind)
+			kind := f.Kind
+			if kind == "ref" {
+				kind = ""
+			}
+			return resolveNamedType(ref, kind)
 		}
 	}
 
@@ -379,9 +383,13 @@ func resolveFieldTypeWithPkg(f Field, resolver *TypeResolver, parentPath string,
 			} else if t, ok := f.MapValueT.(float64); ok {
 				valueType = scalarTypes[int(t)]
 			}
-		} else if f.MapValueKind == "message" || f.MapValueKind == "enum" {
+		} else if f.MapValueKind == "message" || f.MapValueKind == "enum" || f.MapValueKind == "ref" {
 			if ref, ok := f.MapValueT.(string); ok {
-				valueType = resolveNamedType(ref, f.MapValueKind)
+				kind := f.MapValueKind
+				if kind == "ref" {
+					kind = ""
+				}
+				valueType = resolveNamedType(ref, kind)
 			}
 		}
 		if valueType == "" {

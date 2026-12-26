@@ -15,51 +15,51 @@ path = "src/bin/cursor-server.rs"
 
 [dependencies]
 async-stream = "0.3"
-axum = "0.8"
+axum = { workspace = true }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 dom_smoothie = "0.18"
-dirs = "6"
+dirs = { workspace = true }
 encoding_rs = "0.8"
 eventsource-stream = "0.2"
 futures-util = "0.3"
 globset = "0.4"
-hex = "0.4"
+hex = { workspace = true }
 hudsucker = { version = "0.25", features = ["http2"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 include_dir = "0.7"
 json5 = "0.4"
-parking_lot = "0.12"
+parking_lot = { workspace = true }
 pem = "3"
 prost = "0.13"
 prost-types = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "brotli", "deflate", "gzip", "json", "native-tls", "socks", "stream", "system-proxy", "zstd"] }
-regex = "1"
-rcgen = { version = "0.14", features = ["aws_lc_rs", "pem", "x509-parser"] }
+reqwest = { workspace = true, features = ["blocking", "brotli", "deflate", "gzip", "json", "native-tls", "socks", "stream", "system-proxy", "zstd"] }
+regex = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 scraper = "0.24"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 serde_yaml = "0.9"
 semble-core = { path = "../crates/semble-core" }
-sha1 = "0.10"
-sha2 = "0.10"
+sha2 = { workspace = true }
 similar = "2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
-tempfile = "3"
-thiserror = "2"
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 time = "0.3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time", "net"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time", "net"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = "0.7"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 tower-http = { version = "0.6", features = ["cors", "decompression-gzip", "fs"] }
-url = "2"
+url = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { workspace = true }
+
 [build-dependencies]
 prost-build = "0.13"
 protoc-bin-vendored = "3"
@@ -69,7 +69,8 @@ flate2 = "1"
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+sha1 = "0.10"
 system-configuration = "0.7"

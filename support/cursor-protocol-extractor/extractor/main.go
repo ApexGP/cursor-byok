@@ -8,7 +8,27 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
+
+// parsePackageFilter 解析逗号分隔的输出包白名单；空串返回 nil（输出全部非 google 包）。
+func parsePackageFilter(raw string) map[string]bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	allowed := make(map[string]bool)
+	for _, item := range strings.Split(trimmed, ",") {
+		pkg := strings.TrimSpace(item)
+		if pkg != "" {
+			allowed[pkg] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	return allowed
+}
 
 // inputPaths 支持命令行重复传入 bundle 路径。
 type inputPaths []string
@@ -50,6 +70,7 @@ func main() {
 	var inputs inputPaths
 	flag.Var(&inputs, "input", "Path to a JS bundle; repeat to merge multiple bundles")
 	outputDir := flag.String("output", "", "Output directory for proto files (required; use scripts/extract.sh for the repository source)")
+	packagesFlag := flag.String("packages", "", "Comma-separated proto package names to emit (empty emits all non-google packages)")
 	skipFormat := flag.Bool("skip-format", false, "Skip prettier formatting")
 	strict := flag.Bool("strict", true, "Fail when extraction validation detects unresolved/placeholder output")
 	flag.Parse()
@@ -122,7 +143,7 @@ func main() {
 	// 运行提取器
 	fmt.Println("Extracting Proto definitions...")
 	SetStrictMode(*strict)
-	ExtractProtosFromFiles(tempFileNames, *outputDir)
+	ExtractProtosFromFiles(tempFileNames, *outputDir, parsePackageFilter(*packagesFlag))
 
 	for _, tempFileName := range tempFileNames {
 		_ = os.Remove(tempFileName)

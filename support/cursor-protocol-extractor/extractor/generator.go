@@ -4,10 +4,12 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 )
 
-// generateProtos 按协议包聚合声明并生成对应文件。
-func generateProtos(messages []Message, enums []Enum, services []Service, resolver *TypeResolver, outputDir string) {
+// generateProtos 按协议包聚合声明并生成对应文件；allowedPackages 非空时仅写出白名单包，
+// 但先建立全局 allMessages/allEnums 索引以保留跨包类型内联复制。
+func generateProtos(messages []Message, enums []Enum, services []Service, resolver *TypeResolver, outputDir string, allowedPackages map[string]bool) {
 	os.MkdirAll(outputDir, 0755)
 
 	// 按协议包聚合声明。
@@ -56,10 +58,21 @@ func generateProtos(messages []Message, enums []Enum, services []Service, resolv
 	// 每轮生成前重置已复制类型索引。
 	copiedTypes = make(map[string]map[string]string)
 
-	for pkgName, pkg := range packages {
+	pkgNames := make([]string, 0, len(packages))
+	for pkgName := range packages {
+		pkgNames = append(pkgNames, pkgName)
+	}
+	sort.Strings(pkgNames)
+
+	for _, pkgName := range pkgNames {
+		pkg := packages[pkgName]
 		// Google 标准包直接使用官方协议文件。
 		if isGooglePkg(pkgName) {
 			fmt.Printf("跳过: %s (使用官方 proto 文件)\n", pkgName)
+			continue
+		}
+		if len(allowedPackages) > 0 && !allowedPackages[pkgName] {
+			fmt.Printf("跳过: %s (未包含在 -packages 过滤列表)\n", pkgName)
 			continue
 		}
 
@@ -199,14 +212,22 @@ func collectFieldRefsSimple(f Field, currentPkg string, preferredPkg string, con
 	}
 
 	var refs []refWithKind
-	if f.Kind == "message" || f.Kind == "enum" {
+	if f.Kind == "message" || f.Kind == "enum" || f.Kind == "ref" {
 		if v, ok := f.T.(string); ok {
-			refs = append(refs, refWithKind{ref: v, kind: f.Kind})
+			kind := f.Kind
+			if kind == "ref" {
+				kind = ""
+			}
+			refs = append(refs, refWithKind{ref: v, kind: kind})
 		}
 	}
-	if f.Kind == "map" && (f.MapValueKind == "message" || f.MapValueKind == "enum") {
+	if f.Kind == "map" && (f.MapValueKind == "message" || f.MapValueKind == "enum" || f.MapValueKind == "ref") {
 		if v, ok := f.MapValueT.(string); ok {
-			refs = append(refs, refWithKind{ref: v, kind: f.MapValueKind})
+			kind := f.MapValueKind
+			if kind == "ref" {
+				kind = ""
+			}
+			refs = append(refs, refWithKind{ref: v, kind: kind})
 		}
 	}
 
@@ -316,15 +337,23 @@ func collectImports(currentPkg string, messages []Message, services []Service, r
 
 	for _, msg := range messages {
 		for _, f := range msg.Fields {
-			if f.Kind == "message" || f.Kind == "enum" {
+			if f.Kind == "message" || f.Kind == "enum" || f.Kind == "ref" {
 				if ref, ok := f.T.(string); ok {
-					addImport(ref, msg.Pos, msg.ModuleStart, f.Kind)
+					kind := f.Kind
+					if kind == "ref" {
+						kind = ""
+					}
+					addImport(ref, msg.Pos, msg.ModuleStart, kind)
 				}
 			}
 			// map 值类型也可能引用标准包。
-			if f.Kind == "map" && (f.MapValueKind == "message" || f.MapValueKind == "enum") {
+			if f.Kind == "map" && (f.MapValueKind == "message" || f.MapValueKind == "enum" || f.MapValueKind == "ref") {
 				if ref, ok := f.MapValueT.(string); ok {
-					addImport(ref, msg.Pos, msg.ModuleStart, f.MapValueKind)
+					kind := f.MapValueKind
+					if kind == "ref" {
+						kind = ""
+					}
+					addImport(ref, msg.Pos, msg.ModuleStart, kind)
 				}
 			}
 		}

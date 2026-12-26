@@ -2,10 +2,35 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 )
+
+// parseJSInt 解析 JS 整数或科学计数法整数（如 1e3 -> 1000）。
+func parseJSInt(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, errors.New("empty integer")
+	}
+	if v, err := strconv.Atoi(trimmed); err == nil {
+		return v, nil
+	}
+	f, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid JS integer %q: %w", raw, err)
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, fmt.Errorf("non-integer JS number %q", raw)
+	}
+	if f < math.MinInt32 || f > math.MaxInt32 {
+		return 0, fmt.Errorf("JS integer out of int32 range: %q", raw)
+	}
+	return int(f), nil
+}
 
 // isGooglePkg 判断是否为无需重复生成的 Google 标准包。
 func isGooglePkg(pkg string) bool {
@@ -106,34 +131,42 @@ var activeDiagnostics *extractionDiagnostics
 
 // 字段解析正则覆盖压缩 bundle 的各类声明形式。
 var (
-	noRe                    = regexp.MustCompile(`(?:^|[,{]\s*)no:\s*(\d+)`)
-	nameRe                  = regexp.MustCompile(`(?:^|[,{]\s*)name:\s*["']([^"']+)["']`)
-	kindRe                  = regexp.MustCompile(`(?:^|[,{]\s*)kind:\s*["']([^"']+)["']`)
-	enumTypeRe              = regexp.MustCompile(`[,\s]T:\s*[\w$.]+\.getEnumType\s*\(\s*([\w$.]+)\s*\)`)
-	tRe                     = regexp.MustCompile(`[,\s]T:\s*([\w$.]+)`)
-	oneofRe                 = regexp.MustCompile(`oneof:\s*["']([^"']+)["']`)
-	repeatedRe              = regexp.MustCompile(`repeated:\s*(!0|true)`)
-	optRe                   = regexp.MustCompile(`opt:\s*(!0|true)`)
-	keyRe                   = regexp.MustCompile(`[,\s]K:\s*(\d+)`)
-	mapValueRe              = regexp.MustCompile(`V:\s*\{([^}]*)\}`)
-	mapValueKRe             = regexp.MustCompile(`(?:^|[,{]\s*)kind:\s*["'](\w+)["']`)
-	mapValueTRe             = regexp.MustCompile(`[,\s]T:\s*([\w$.]+)`)
-	shorthandTRe            = regexp.MustCompile(`(?:^|[,\{])\s*T\s*(?:[,\}])`)
-	oneofNameRe             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	fieldNameRe             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	placeholderRe           = regexp.MustCompile(`^\s*(optional\s+|repeated\s+)?[A-Za-z_][A-Za-z0-9_.<>]*\s+(field_\d+|unknown(?:_[A-Za-z0-9_]+)?)\s*=\s*\d+\s*;`)
-	varAliasRe              = regexp.MustCompile(`\b(?:let|const|var)\s+([\w$]+)\s*=\s*([\w$]+)\s*(?:[,;])`)
-	assignmentAliasRe       = regexp.MustCompile(`(?:^|[;,({])\s*([\w$]+)\s*=\s*([\w$]+)\s*([,;}])`)
-	webpackExportBlockRe    = regexp.MustCompile(`[\w$]+\.d\(\s*[\w$]+\s*,\s*\{`)
-	webpackExportEntryRe    = regexp.MustCompile(`(?:^|[,\{])\s*([\w$]+)\s*:\s*\(\s*\)\s*=>\s*([\w$]+)`)
-	moduleImportRe          = regexp.MustCompile(`(?:\b(?:var|let|const)\s+|,)\s*([\w$]+)\s*=\s*[\w$]+\(\s*(\d+)\s*\)`)
-	typeNameDeclarationRe   = regexp.MustCompile(`(?:\bthis|[\w$]+)\.typeName\s*=\s*["']([\w.]+)["']`)
-	serviceDeclarationRe    = regexp.MustCompile(`\{\s*typeName\s*:\s*["']([\w.]+)["']\s*,\s*methods\s*:`)
-	messageDeclarationRe    = regexp.MustCompile(`\.makeMessageType\s*\(\s*["']([\w.]+)["']`)
-	enumDeclarationRe       = regexp.MustCompile(`\.makeEnum\s*\(\s*["']([\w.]+)["']`)
-	legacyEnumDeclarationRe = regexp.MustCompile(`\.setEnumType\s*\(\s*[\w$]+\s*,\s*["']([\w.]+)["']`)
-	streamCloseRe           = regexp.MustCompile(`(?s)message\s+ExecClientControlMessage\s*\{.*?ExecClientStreamClose\s+stream_close\s*=\s*1\s*;`)
-	shellStdoutRe           = regexp.MustCompile(`(?s)message\s+ShellStream\s*\{.*?ShellStreamStdout\s+stdout\s*=\s*1\s*;`)
+	noRe                      = regexp.MustCompile(`(?:^|[,{]\s*)no:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)`)
+	nameRe                    = regexp.MustCompile(`(?:^|[,{]\s*)name:\s*["']([^"']+)["']`)
+	kindRe                    = regexp.MustCompile(`(?:^|[,{]\s*)kind:\s*["']([^"']+)["']`)
+	enumTypeRe                = regexp.MustCompile(`[,\s]T:\s*[\w$.]+\.getEnumType\s*\(\s*([\w$.]+)\s*\)`)
+	tRe                       = regexp.MustCompile(`[,\s]T:\s*([\w$.]+)`)
+	oneofRe                   = regexp.MustCompile(`oneof:\s*["']([^"']+)["']`)
+	repeatedRe                = regexp.MustCompile(`repeated:\s*(!0|true)`)
+	optRe                     = regexp.MustCompile(`opt:\s*(!0|true)`)
+	keyRe                     = regexp.MustCompile(`[,\s]K:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)`)
+	mapValueRe                = regexp.MustCompile(`V:\s*\{([^}]*)\}`)
+	mapValueKRe               = regexp.MustCompile(`(?:^|[,{]\s*)kind:\s*["'](\w+)["']`)
+	mapValueTRe               = regexp.MustCompile(`[,\s]T:\s*([\w$.]+)`)
+	shorthandTRe              = regexp.MustCompile(`(?:^|[,\{])\s*T\s*(?:[,\}])`)
+	oneofNameRe               = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	fieldNameRe               = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	placeholderRe             = regexp.MustCompile(`^\s*(optional\s+|repeated\s+)?[A-Za-z_][A-Za-z0-9_.<>]*\s+(field_\d+|unknown(?:_(?:field_)?\d+)?)\s*=\s*\d+\s*;`)
+	varAliasRe                = regexp.MustCompile(`\b(?:let|const|var)\s+([\w$]+)\s*=\s*([\w$]+)\s*(?:[,;])`)
+	assignmentAliasRe         = regexp.MustCompile(`(?:^|[;,({])\s*([\w$]+)\s*=\s*([\w$]+)\s*([,;}])`)
+	webpackExportBlockRe      = regexp.MustCompile(`[\w$]+\.d\(\s*[\w$]+\s*,\s*\{`)
+	webpackArrayExportBlockRe = regexp.MustCompile(`[\w$]+\.d\(\s*[\w$]+\s*,\s*\[`)
+	webpackExportEntryRe      = regexp.MustCompile(`(?:^|[,\{])\s*([\w$]+)\s*:\s*\(\s*\)\s*=>\s*([\w$]+)`)
+	webpackArrayGetterRe      = regexp.MustCompile(`^\(\s*\)\s*=>\s*([\w$]+)$`)
+	jsIdentRe                 = regexp.MustCompile(`^[\w$]+$`)
+	moduleImportRe            = regexp.MustCompile(`(?:\b(?:var|let|const)\s+|[,;])\s*([\w$]+)\s*=\s*(?:\([^()]*,\s*)?[\w$]+\(\s*(\d+)\s*\)`)
+	packagePrefixVarRe        = regexp.MustCompile(`(?:(?:const|let|var)\s+|[,;(\{]\s*)([\w$]+)\s*=\s*(?:\([^()]*,\s*)?["']([a-z][a-z0-9_.]*\.)["']`)
+	compactBaseClassRe        = regexp.MustCompile(`class\s+([\w$]+)\s+extends\s+[\w$.]+\s*\{[^{}]*\{[^{}]*\}[^{}]*static\s+\$p\s*\(\s*\)\s*\{\s*return(?:\s+([\w$]+)|\s*["']([^"']+)["'])\s*\}\s*\}`)
+	compactEnumRe             = regexp.MustCompile(`([\w$]+)\s*=\s*(?:\([^()]*,\s*)?(?:\(0\s*,\s*[\w$.]+\)|[\w$.]+)\s*\(\s*[\w$.]+\.proto3\s*,\s*(?:([\w$]+)|["']([^"']+)["'])\s*,\s*["']([\w.]+)["']\s*,\s*\[`)
+	typeNameDeclarationRe     = regexp.MustCompile(`(?:\bthis|[\w$]+)\.typeName\s*=\s*["']([\w.]+)["']`)
+	serviceDeclarationRe      = regexp.MustCompile(`\{\s*typeName\s*:\s*["']([\w.]+)["']\s*,\s*methods\s*:`)
+	messageDeclarationRe      = regexp.MustCompile(`\.makeMessageType\s*\(\s*["']([\w.]+)["']`)
+	enumDeclarationRe         = regexp.MustCompile(`\.makeEnum\s*\(\s*["']([\w.]+)["']`)
+	legacyEnumDeclarationRe   = regexp.MustCompile(`\.setEnumType\s*\(\s*[\w$]+\s*,\s*["']([\w.]+)["']`)
+	compactDollarDeclRe       = regexp.MustCompile(`static\s+\$\s*\(\s*\)\s*\{\s*return\s*\[\s*["']([\w.]+)(?:\||["'])`)
+	compactEnumDeclRe         = regexp.MustCompile(`(?:\(0\s*,\s*[\w$.]+\)|[\w$.]+)\s*\(\s*[\w$.]+\.proto3\s*,\s*(?:[\w$]+|["'][^"']+["'])\s*,\s*["']([\w.]+)["']\s*,\s*\[`)
+	streamCloseRe             = regexp.MustCompile(`(?s)message\s+ExecClientControlMessage\s*\{.*?ExecClientStreamClose\s+stream_close\s*=\s*1\s*;`)
+	shellStdoutRe             = regexp.MustCompile(`(?s)message\s+ShellStream\s*\{.*?ShellStreamStdout\s+stdout\s*=\s*1\s*;`)
 )
 
 // Field 描述一个待渲染的 protobuf 字段。

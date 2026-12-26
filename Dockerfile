@@ -14,8 +14,6 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY server/ server/
 COPY crates/semble-core/ crates/semble-core/
-COPY support/benchmarks/semble/Cargo.toml support/benchmarks/semble/Cargo.toml
-COPY support/benchmarks/semble/src/ support/benchmarks/semble/src/
 COPY apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/Cargo.toml
 COPY apps/desktop/src-tauri/build.rs apps/desktop/src-tauri/build.rs
 COPY apps/desktop/src-tauri/src/ apps/desktop/src-tauri/src/
