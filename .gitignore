@@ -19,6 +19,7 @@ node_modules/
 # Local runtime data and logs
 .task
 /local-docs/
+/docs/superpowers/
 logs/
 logs.zip
 /server/*.db

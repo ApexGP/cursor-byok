@@ -6,9 +6,10 @@
 
 cursor-byok is an open-source local model gateway for Cursor. It connects Cursor to the OpenAI- and Anthropic-compatible services you configure, while keeping tool calling, Skills, MCP, and multi-turn Agent workflows available.
 
-[简体中文](./README-CN.md) · [Download](https://github.com/ApexGP/cursor-byok/releases/latest) · [Report an Issue](https://github.com/ApexGP/cursor-byok/issues)
+[简体中文](./README-CN.md) · [Docs](./docs/README.md) · [Download](https://github.com/ApexGP/cursor-byok/releases/latest) · [Report an Issue](https://github.com/ApexGP/cursor-byok/issues)
 
 [![Release](https://img.shields.io/github/v/release/ApexGP/cursor-byok?style=flat-square)](https://github.com/ApexGP/cursor-byok/releases/latest)
+[![Cursor Support](https://img.shields.io/badge/Cursor-%3C%3D%203.31.15-orange?style=flat-square)](https://github.com/ApexGP/cursor-byok/issues/8)
 [![Downloads](https://img.shields.io/github/downloads/ApexGP/cursor-byok/total?style=flat-square)](https://github.com/ApexGP/cursor-byok/releases)
 [![License](https://img.shields.io/github/license/ApexGP/cursor-byok?style=flat-square)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](https://github.com/ApexGP/cursor-byok/releases/latest)
@@ -165,6 +166,7 @@ cursor-byok/
 │   └── semble-core/   # local code index and search core
 ├── protocols/
 │   └── cursor/        # single source of truth for Cursor protocols
+├── docs/              # design, interface standards, and development constraints
 ├── support/           # repository support tools
 │   ├── cursor-protocol-extractor/ # protocol extraction and Go codegen
 │   ├── diagnostics/               # issue JSON parser for agents
@@ -176,7 +178,7 @@ cursor-byok/
 
 </details>
 
-For the server-level module map, request lifecycle, and checkpoint invariants, see [CONTRIBUTING.md](./CONTRIBUTING.md#architecture).
+For design docs, interface standards, and development constraints, see [docs/README.md](./docs/README.md). For the server-level module map, request lifecycle, and checkpoint invariants, see [CONTRIBUTING.md](./CONTRIBUTING.md#architecture).
 
 ## Community and Support
 

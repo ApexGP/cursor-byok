@@ -461,7 +461,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 66,
+          "line": 70,
           "column": 18
         }
       ]
@@ -1126,7 +1126,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 100,
+          "line": 110,
           "column": 41
         }
       ]
@@ -1181,8 +1181,13 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 91,
+          "line": 95,
           "column": 39
+        },
+        {
+          "file": "features/diagnostics/DiagnosticsDialog.tsx",
+          "line": 104,
+          "column": 47
         }
       ]
     },
@@ -1632,7 +1637,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 98,
+          "line": 108,
           "column": 52
         },
         {
@@ -2028,20 +2033,6 @@
           "file": "shared/ui/ModelSelect.tsx",
           "line": 102,
           "column": 34
-        }
-      ]
-    },
-    "5d59857bf039cac9": {
-      "source": "Cursor 助手 v{version}",
-      "kind": "template",
-      "placeholders": [
-        "version"
-      ],
-      "refs": [
-        {
-          "file": "shell/AppHeader.tsx",
-          "line": 34,
-          "column": 18
         }
       ]
     },
@@ -2474,7 +2465,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 101,
+          "line": 111,
           "column": 70
         }
       ]
@@ -2498,8 +2489,8 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 81,
-          "column": 48
+          "line": 85,
+          "column": 64
         }
       ]
     },
@@ -2695,7 +2686,7 @@
         },
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 61,
+          "line": 64,
           "column": 12
         }
       ]
@@ -3672,7 +3663,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 104,
+          "line": 114,
           "column": 23
         }
       ]
@@ -3737,7 +3728,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 77,
+          "line": 81,
           "column": 11
         }
       ]
@@ -4019,8 +4010,8 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 108,
-          "column": 64
+          "line": 120,
+          "column": 59
         }
       ]
     },
@@ -4178,7 +4169,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 102,
+          "line": 112,
           "column": 55
         }
       ]
@@ -4313,8 +4304,8 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 94,
-          "column": 66
+          "line": 119,
+          "column": 44
         }
       ]
     },
@@ -4477,7 +4468,7 @@
       "refs": [
         {
           "file": "features/diagnostics/DiagnosticsDialog.tsx",
-          "line": 111,
+          "line": 123,
           "column": 63
         }
       ]

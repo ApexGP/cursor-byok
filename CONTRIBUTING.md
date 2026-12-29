@@ -13,8 +13,11 @@ For vulnerability reporting and the security model, read
 
 ## Start here
 
-- Read [AGENTS.md](./AGENTS.md), this file, and [SECURITY.md](./SECURITY.md)
-  before changing code.
+- Read [AGENTS.md](./AGENTS.md), this file, [SECURITY.md](./SECURITY.md), and
+  the engineering docs in [docs/README.md](./docs/README.md)
+  ([architecture](./docs/architecture.md), [interfaces](./docs/interfaces.md),
+  [development constraints](./docs/development-constraints.md)) before changing
+  code.
 - Search existing issues and pull requests before starting. For a large change,
   open an issue or draft PR first so the approach can be agreed before the
   implementation hardens.
@@ -369,6 +372,11 @@ bodies, credentials, or full database files.
 
 - Update `README.md` and `README-CN.md` for user-facing behavior.
 - Update this file for setup, architecture, or review-process changes.
+- Update [docs/README.md](./docs/README.md) and its sibling guides
+  ([docs/architecture.md](./docs/architecture.md),
+  [docs/interfaces.md](./docs/interfaces.md),
+  [docs/development-constraints.md](./docs/development-constraints.md)) when
+  module boundaries, API/protocol contracts, or engineering invariants change.
 - Update [SECURITY.md](./SECURITY.md) when the trust boundary changes.
 - Keep contributor guidance in tracked files; do not rely on untracked local
   process notes.

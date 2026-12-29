@@ -6,9 +6,10 @@
 
 cursor-byok 是一个开源的本机 Cursor 模型网关。它把 Cursor 的 Agent 请求转发到你配置的 OpenAI / Anthropic 兼容服务，并尽可能保留工具调用、Skills、MCP 和多轮对话能力。
 
-[English](./README.md) · [下载](https://github.com/ApexGP/cursor-byok/releases/latest) · [提交问题](https://github.com/ApexGP/cursor-byok/issues)
+[English](./README.md) · [文档](./docs/README.md) · [下载](https://github.com/ApexGP/cursor-byok/releases/latest) · [提交问题](https://github.com/ApexGP/cursor-byok/issues)
 
 [![Release](https://img.shields.io/github/v/release/ApexGP/cursor-byok?style=flat-square)](https://github.com/ApexGP/cursor-byok/releases/latest)
+[![Cursor 版本支持](https://img.shields.io/badge/Cursor-%E2%89%A4%203.31.15-orange?style=flat-square)](https://github.com/ApexGP/cursor-byok/issues/8)
 [![Downloads](https://img.shields.io/github/downloads/ApexGP/cursor-byok/total?style=flat-square)](https://github.com/ApexGP/cursor-byok/releases)
 [![License](https://img.shields.io/github/license/ApexGP/cursor-byok?style=flat-square)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](https://github.com/ApexGP/cursor-byok/releases/latest)
@@ -165,6 +166,7 @@ cursor-byok/
 │   └── semble-core/   # 本地代码索引与搜索核心库
 ├── protocols/
 │   └── cursor/        # Cursor 协议定义的唯一来源
+├── docs/              # 设计、接口标准与开发约束
 ├── support/           # 仓库辅助设施
 │   ├── cursor-protocol-extractor/ # 协议提取与 Go 代码生成
 │   ├── diagnostics/               # 供 agent 解析 Issue JSON 的脚本
@@ -176,7 +178,7 @@ cursor-byok/
 
 </details>
 
-服务端模块图、请求生命周期和检查点不变量见 [CONTRIBUTING.md](./CONTRIBUTING.md#architecture)。
+设计文档、接口标准与开发约束见 [docs/README.md](./docs/README.md)；服务端模块图、请求生命周期和检查点不变量见 [CONTRIBUTING.md](./CONTRIBUTING.md#architecture)。
 
 ## 社区与反馈
 
